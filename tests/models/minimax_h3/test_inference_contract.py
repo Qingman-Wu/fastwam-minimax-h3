@@ -91,14 +91,14 @@ class CountingTextConditioner(nn.Module):
         )
 
 
-def make_model(*, text_conditioner=None):
+def make_model(*, text_conditioner=None, torch_dtype=torch.float32):
     return FastWAMH3(
         video_expert=RecordingJointVideoExpert(),
         action_expert=InferenceActionExpert(),
         vae=InferenceVAE(),
         text_conditioner=text_conditioner,
         device="cpu",
-        torch_dtype=torch.float32,
+        torch_dtype=torch_dtype,
         video_train_shift=12.0,
         video_infer_shift=12.0,
         video_num_train_timesteps=1000,
@@ -146,6 +146,19 @@ def test_joint_inference_updates_full_video_and_action_at_every_step():
     assert output["video_latents"].shape == (2, 2, 2, 2)
     assert output["action"].shape == (4, 3)
     assert not torch.equal(output["action"], torch.zeros_like(output["action"]))
+
+
+def test_bf16_inference_keeps_video_fp32_and_action_bf16():
+    model = make_model(torch_dtype=torch.bfloat16)
+
+    model.infer(**infer_kwargs())
+
+    assert model.video_expert.calls
+    for call in model.video_expert.calls:
+        assert call["video"].dtype == torch.float32
+        assert call["keyframe"].dtype == torch.float32
+        assert call["action"].dtype == torch.bfloat16
+        assert call["state"].dtype == torch.bfloat16
 
 
 def test_inference_accepts_unbatched_cached_qwen_rows():

@@ -506,7 +506,7 @@ class FastWAMH3(nn.Module):
             posterior_noise = torch.randn_like(video_mean)
             clean_video = (
                 video_mean + torch.exp(0.5 * video_logvar) * posterior_noise
-            ).to(dtype=self.torch_dtype)
+            ).to(dtype=torch.float32)
 
             cached_keyframe = sample.get("clean_keyframe_latents")
             if cached_keyframe is None:
@@ -521,7 +521,7 @@ class FastWAMH3(nn.Module):
                 clean_keyframe = cached_keyframe.to(
                     device=self.device, dtype=torch.float32, non_blocking=True
                 )
-            clean_keyframe = clean_keyframe.to(dtype=self.torch_dtype)
+            clean_keyframe = clean_keyframe.to(dtype=torch.float32)
 
         if base_progress is None:
             base_progress = torch.rand(
@@ -543,12 +543,12 @@ class FastWAMH3(nn.Module):
         keyframe_noise = (
             torch.randn_like(clean_keyframe)
             if keyframe_noise is None
-            else keyframe_noise.to(device=self.device, dtype=self.torch_dtype)
+            else keyframe_noise.to(device=self.device, dtype=torch.float32)
         )
         video_noise = (
             torch.randn_like(clean_video)
             if video_noise is None
-            else video_noise.to(device=self.device, dtype=self.torch_dtype)
+            else video_noise.to(device=self.device, dtype=torch.float32)
         )
         action_noise = (
             torch.randn_like(action)
@@ -826,7 +826,7 @@ class FastWAMH3(nn.Module):
                 device=self.device,
                 process_image=True,
             )
-        clean_keyframe = clean_keyframe.to(dtype=self.torch_dtype)
+        clean_keyframe = clean_keyframe.to(dtype=torch.float32)
 
         latent_t = MiniMaxH3VAEAdapter.latent_temporal_length(num_frames)
         latent_h = height // int(self.vae.upsampling_factor)
@@ -852,6 +852,7 @@ class FastWAMH3(nn.Module):
             supplied: torch.Tensor | None,
             shape: tuple[int, ...],
             name: str,
+            dtype: torch.dtype,
         ) -> torch.Tensor:
             if supplied is None:
                 value = torch.randn(
@@ -864,13 +865,26 @@ class FastWAMH3(nn.Module):
                 if tuple(supplied.shape) != shape:
                     raise ValueError(f"{name} must have shape {shape}")
                 value = supplied
-            return value.to(device=self.device, dtype=self.torch_dtype)
+            return value.to(device=self.device, dtype=dtype)
 
         keyframe_noise = prepare_noise(
-            keyframe_noise, tuple(clean_keyframe.shape), "keyframe_noise"
+            keyframe_noise,
+            tuple(clean_keyframe.shape),
+            "keyframe_noise",
+            torch.float32,
         )
-        latents_video = prepare_noise(video_noise, video_shape, "video_noise")
-        latents_action = prepare_noise(action_noise, action_shape, "action_noise")
+        latents_video = prepare_noise(
+            video_noise,
+            video_shape,
+            "video_noise",
+            torch.float32,
+        )
+        latents_action = prepare_noise(
+            action_noise,
+            action_shape,
+            "action_noise",
+            self.torch_dtype,
+        )
         keyframe_condition = augment_keyframe_latents(
             clean_keyframe,
             keyframe_noise,

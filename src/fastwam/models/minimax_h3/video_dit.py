@@ -641,9 +641,10 @@ class MiniMaxH3VideoBackbone(nn.Module):
     def project_video_patches(self, patches: torch.Tensor) -> torch.Tensor:
         """Run the checkpoint's FP32 patch projection, then enter H3 BF16."""
 
-        projected = self.video_patch_proj(
-            patches.to(self.video_patch_proj.weight.dtype)
-        )
+        with torch.autocast(device_type=patches.device.type, enabled=False):
+            projected = self.video_patch_proj(
+                patches.to(self.video_patch_proj.weight.dtype)
+            )
         return projected.to(self.condition_proj.weight.dtype)
 
     def forward_joint(
@@ -732,11 +733,16 @@ class MiniMaxH3VideoBackbone(nn.Module):
             (batch_size, max_text_length, self.hidden_size)
         )
         qwen_hidden[qwen_valid] = refined_flat
+        projected_video = self.project_video_patches(
+            torch.cat((keyframe_patches, video_patches), dim=1)
+        )
+        projected_keyframe = projected_video[:, :keyframe_rows]
+        projected_target = projected_video[:, keyframe_rows:]
         h3_hidden = torch.cat(
             (
                 qwen_hidden,
-                self.project_video_patches(keyframe_patches),
-                self.project_video_patches(video_patches),
+                projected_keyframe,
+                projected_target,
             ),
             dim=1,
         )

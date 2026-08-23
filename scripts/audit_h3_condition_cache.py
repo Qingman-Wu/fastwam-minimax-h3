@@ -16,6 +16,7 @@ from fastwam.datasets.h3_condition_cache import (
     H3_CACHE_MANIFEST,
     H3_REFINED_CACHE_MANIFEST,
     H3_REFINED_CACHE_SCHEMA_VERSION,
+    H3_REFINED_CACHE_SUFFIX,
     _load_cache_manifest,
     h3_condition_cache_path,
     load_h3_condition_cache_file,
@@ -129,7 +130,7 @@ def main(cfg: DictConfig) -> None:
         manifest["schema_version"] == H3_REFINED_CACHE_SCHEMA_VERSION
     )
     cache_suffix = (
-        "*.h3-post-refiner-v4.pt"
+        f"*{H3_REFINED_CACHE_SUFFIX}"
         if refined_cache
         else "*.h3-qwen-prenorm-layer50-v3.pt"
     )
@@ -137,6 +138,12 @@ def main(cfg: DictConfig) -> None:
         H3_REFINED_CACHE_MANIFEST if refined_cache else H3_CACHE_MANIFEST
     )
     cache_files = sorted(cache_dir.glob(cache_suffix))
+    expected_cache_names = {path.name for path in cache_files}
+    foreign_cache_files = sorted(
+        path.name
+        for path in cache_dir.glob("*.h3-post-refiner-*.pt")
+        if path.name not in expected_cache_names
+    )
     scanned_cache_files = (
         cache_files
         if max_cache_files is None
@@ -316,7 +323,12 @@ def main(cfg: DictConfig) -> None:
         if complete_reference_audit
         else None
     )
-    passed = not file_errors and not reference_errors and not missing_referenced_files
+    passed = (
+        not file_errors
+        and not reference_errors
+        and not missing_referenced_files
+        and not foreign_cache_files
+    )
     if expected_sample_count is not None and dataset_length is not None:
         passed = passed and dataset_length == expected_sample_count
     if complete_reference_audit:
@@ -344,7 +356,7 @@ def main(cfg: DictConfig) -> None:
     )
 
     report = {
-        "schema_version": 2,
+        "schema_version": 3,
         "passed": passed,
         **gates,
         "world_size": world_size,
@@ -357,6 +369,7 @@ def main(cfg: DictConfig) -> None:
         "unique_file_row_length_histogram": file_histogram,
         "unique_file_max_rows": unique_file_max_rows,
         "file_errors": file_errors,
+        "foreign_cache_files": foreign_cache_files[:max_recorded_errors],
         "dataset_reference_audit_enabled": verify_dataset_references,
         "dataset_length": dataset_length,
         "expected_sample_count": expected_sample_count,

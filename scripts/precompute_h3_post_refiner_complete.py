@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import uuid
 from pathlib import Path
 
 import hydra
@@ -17,22 +16,21 @@ from PIL import Image
 from tqdm import tqdm
 
 from convert_h3_post_refiner_cache import (
-    OUTPUT_SUFFIX,
-    SCHEMA_VERSION,
     _artifact_stat_signature,
     _refiner_artifact_paths,
-    _tensor_digest,
 )
 from fastwam.datasets.h3_condition_cache import (
+    H3_REFINED_CACHE_SCHEMA_VERSION,
     h3_condition_cache_path,
+    h3_condition_tensor_digest,
     load_h3_condition_cache_file,
+    save_h3_refined_condition_cache_file,
 )
 from fastwam.models.minimax_h3.text_encoder import (
     H3_QWEN_ENCODER_SIGNATURE,
     H3_QWEN_PRESENTATION_SIGNATURE,
     MiniMaxH3TextConditioner,
     h3_qwen_artifact_fingerprints,
-    h3_qwen_weight_shards_stat_signature,
 )
 from fastwam.models.minimax_h3.video_dit import (
     H3_CONDITION_REFINER_IMPLEMENTATION_SIGNATURE,
@@ -67,30 +65,28 @@ def _to_pil(first_frame: torch.Tensor) -> Image.Image:
     return Image.fromarray(array)
 
 
-def _save_refined(
-    output_path: Path,
-    *,
-    refined: torch.Tensor,
-    tags: torch.Tensor,
-    refiner_fingerprint: str,
-    source_path: Path | None,
-) -> None:
-    refined = refined.detach().cpu().to(torch.bfloat16).contiguous()
-    tags = tags.detach().cpu().to(torch.long).contiguous()
-    payload = {
-        "schema_version": SCHEMA_VERSION,
-        "source_filename": None if source_path is None else source_path.name,
-        "source_mode": "direct-qwen" if source_path is None else "schema3-reuse",
-        "refiner_fingerprint": refiner_fingerprint,
-        "prompt_embeds": refined,
-        "prompt_token_tags": tags,
-        "payload_sha256": _tensor_digest(refined, tags),
-    }
-    temporary = output_path.with_name(
-        f".{output_path.name}.tmp.{uuid.uuid4().hex}"
-    )
-    torch.save(payload, temporary)
-    os.replace(temporary, output_path)
+def _claim_output(path: Path) -> Path | None:
+    lock_path = path.with_name(f".{path.name}.lock")
+    try:
+        descriptor = os.open(
+            lock_path,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY,
+            0o644,
+        )
+    except FileExistsError:
+        return None
+    with os.fdopen(descriptor, "w") as handle:
+        handle.write(
+            json.dumps(
+                {
+                    "host": os.uname().nodename,
+                    "pid": os.getpid(),
+                },
+                sort_keys=True,
+            )
+            + "\n"
+        )
+    return lock_path
 
 
 @hydra.main(config_path="../configs", config_name="train", version_base="1.3")
@@ -109,10 +105,12 @@ def main(cfg: DictConfig) -> None:
             f"{output_manifest_path}"
         )
     output_manifest = json.loads(output_manifest_path.read_text())
+    if output_manifest.get("schema_version") != H3_REFINED_CACHE_SCHEMA_VERSION:
+        raise ValueError("Complete-stage generation requires schema-5 output")
     source_manifest = output_manifest["source_manifest"]
     model_path = Path(str(cfg.model.model_path))
     actual_fingerprints = h3_qwen_artifact_fingerprints(
-        model_path
+        model_path, include_weight_shards=True
     )
     if (
         actual_fingerprints["qwen_checkpoint_fingerprint"]
@@ -127,8 +125,10 @@ def main(cfg: DictConfig) -> None:
         != H3_QWEN_PRESENTATION_SIGNATURE
         or output_manifest.get("refiner_implementation_signature")
         != H3_CONDITION_REFINER_IMPLEMENTATION_SIGNATURE
+        or output_manifest.get("qwen_weight_shards_fingerprint")
+        != actual_fingerprints["qwen_weight_shards_fingerprint"]
         or output_manifest.get("qwen_weight_shards_stat_signature")
-        != h3_qwen_weight_shards_stat_signature(model_path)
+        != actual_fingerprints["qwen_weight_shards_stat_signature"]
         or output_manifest.get("refiner_artifact_stat_signature")
         != _artifact_stat_signature(
             _refiner_artifact_paths(model_path / "transformer")
@@ -185,8 +185,10 @@ def main(cfg: DictConfig) -> None:
             source_path = h3_condition_cache_path(
                 source_dir, first_frame, instruction
             )
-            digest_name = source_path.name.split(".", 1)[0]
-            output_path = output_dir / f"{digest_name}{OUTPUT_SUFFIX}"
+            source_cache_key = source_path.name.split(".", 1)[0]
+            output_path = h3_condition_cache_path(
+                output_dir, first_frame, instruction
+            )
             if output_path in seen:
                 skipped += 1
                 continue
@@ -206,12 +208,18 @@ def main(cfg: DictConfig) -> None:
                     skipped += 1
                     continue
             seen.add(output_path)
+            lock_path = _claim_output(output_path)
+            if lock_path is None:
+                skipped += 1
+                continue
             pending.append(
                 {
                     "first_frame": first_frame,
                     "instruction": instruction,
                     "source_path": source_path if source_path.is_file() else None,
+                    "source_cache_key": source_cache_key,
                     "output_path": output_path,
+                    "lock_path": lock_path,
                 }
             )
         if pending:
@@ -231,6 +239,7 @@ def main(cfg: DictConfig) -> None:
                     )
             rows = []
             tags = []
+            source_tensor_digests = []
             lengths = []
             for item in pending:
                 if item["source_path"] is None:
@@ -245,6 +254,9 @@ def main(cfg: DictConfig) -> None:
                     reused += 1
                 rows.append(embeddings)
                 tags.append(token_tags)
+                source_tensor_digests.append(
+                    h3_condition_tensor_digest(embeddings, token_tags)
+                )
                 lengths.append(embeddings.shape[0])
             offsets = [0]
             for length in lengths:
@@ -254,13 +266,29 @@ def main(cfg: DictConfig) -> None:
                 torch.tensor(offsets, device=device, dtype=torch.int32),
             ).to(torch.bfloat16)
             for item_index, item in enumerate(pending):
-                _save_refined(
-                    item["output_path"],
-                    refined=refined[offsets[item_index] : offsets[item_index + 1]],
-                    tags=tags[item_index],
-                    refiner_fingerprint=output_manifest["refiner_fingerprint"],
-                    source_path=item["source_path"],
-                )
+                try:
+                    save_h3_refined_condition_cache_file(
+                        item["output_path"],
+                        manifest=output_manifest,
+                        source_cache_key=item["source_cache_key"],
+                        source_mode=(
+                            "direct-qwen"
+                            if item["source_path"] is None
+                            else "schema3-reuse"
+                        ),
+                        source_filename=(
+                            None
+                            if item["source_path"] is None
+                            else item["source_path"].name
+                        ),
+                        source_tensor_sha256=source_tensor_digests[item_index],
+                        embeddings=refined[
+                            offsets[item_index] : offsets[item_index + 1]
+                        ],
+                        token_tags=tags[item_index],
+                    )
+                finally:
+                    item["lock_path"].unlink(missing_ok=True)
         progress.update(min(cache_batch_size, len(indices) - start))
         if rank == 0:
             progress.set_postfix(

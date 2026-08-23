@@ -6,11 +6,11 @@ import hashlib
 import json
 import logging
 import os
+import pickle
 from pathlib import Path
 
 import hydra
 import torch
-import torch.distributed as dist
 from hydra.utils import instantiate
 from omegaconf import DictConfig, OmegaConf
 from tqdm import tqdm
@@ -18,6 +18,7 @@ from tqdm import tqdm
 from fastwam.datasets.h3_vae_cache import (
     h3_vae_cache_path,
     initialize_h3_vae_cache,
+    load_h3_vae_cache,
     save_h3_vae_cache,
 )
 from fastwam.models.minimax_h3.video_vae import MiniMaxH3VAEAdapter
@@ -28,14 +29,50 @@ from fastwam.utils.logging_config import setup_logging
 register_default_resolvers()
 
 
+def _existing_cache_is_valid(
+    cache_dir: str | Path,
+    *,
+    video: torch.Tensor,
+    path: Path,
+) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        load_h3_vae_cache(cache_dir, video=video)
+    except (
+        EOFError,
+        KeyError,
+        OSError,
+        pickle.UnpicklingError,
+        RuntimeError,
+        ValueError,
+    ) as error:
+        logging.getLogger(__name__).warning(
+            "Regenerating invalid H3 VAE cache %s: %s",
+            path,
+            error,
+        )
+        return False
+    return True
+
+
 def _distributed_context() -> tuple[int, int, int]:
+    rank = int(os.environ.get("RANK", "0"))
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    if world_size > 1 and not dist.is_initialized():
+    if world_size > 1:
         torch.cuda.set_device(local_rank)
-        dist.init_process_group(backend="nccl", init_method="env://")
-    rank = dist.get_rank() if dist.is_initialized() else 0
     return rank, world_size, local_rank
+
+
+def _strict_dataset_getter(dataset):
+    getter = getattr(dataset, "get_strict", None)
+    if not callable(getter):
+        raise TypeError(
+            "H3 VAE cache precomputation requires a callable "
+            "`get_strict(index)` dataset API"
+        )
+    return getter
 
 
 def _fingerprint_directory(path: Path) -> str:
@@ -89,19 +126,17 @@ def main(cfg: DictConfig) -> None:
     dataset_config["text_embedding_cache_dir"] = None
     dataset_config["h3_vae_cache_dir"] = None
     dataset = instantiate(dataset_config)
+    strict_getter = _strict_dataset_getter(dataset)
 
     component_dir = Path(str(cfg.model.model_path)) / "video_vae"
     fingerprint = _fingerprint_directory(component_dir)
     overwrite = bool(cfg.get("overwrite", False))
-    if rank == 0:
-        initialize_h3_vae_cache(
-            cache_dir,
-            vae_fingerprint=fingerprint,
-            processor_signature=processor_signature,
-            overwrite=overwrite,
-        )
-    if dist.is_initialized():
-        dist.barrier()
+    initialize_h3_vae_cache(
+        cache_dir,
+        vae_fingerprint=fingerprint,
+        processor_signature=processor_signature,
+        overwrite=overwrite,
+    )
     if not torch.cuda.is_available():
         raise RuntimeError("H3 VAE cache precomputation requires CUDA")
     device = torch.device(f"cuda:{local_rank}")
@@ -120,10 +155,12 @@ def main(cfg: DictConfig) -> None:
     written = 0
     skipped = 0
     for index in indices:
-        sample = dataset[index]
+        sample = strict_getter(index)
         video = sample["video"]
         path = h3_vae_cache_path(cache_dir, video)
-        if path.is_file() and not overwrite:
+        if not overwrite and _existing_cache_is_valid(
+            cache_dir, video=video, path=path
+        ):
             skipped += 1
             progress.update()
             continue
@@ -144,8 +181,6 @@ def main(cfg: DictConfig) -> None:
         if rank == 0:
             progress.set_postfix(written=written, skipped=skipped)
     progress.close()
-    if dist.is_initialized():
-        dist.barrier()
     if rank == 0:
         logging.getLogger(__name__).info(
             "H3 VAE cache complete: written=%d skipped=%d directory=%s",

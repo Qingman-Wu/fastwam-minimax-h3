@@ -22,8 +22,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--sequence-length", type=int, default=8)
-    parser.add_argument("--max-relative-rms", type=float, default=0.02)
-    parser.add_argument("--min-cosine", type=float, default=0.999)
+    parser.add_argument("--max-abs-diff", type=float, default=0.0)
+    parser.add_argument("--max-relative-rms", type=float, default=0.0)
+    parser.add_argument("--min-cosine", type=float, default=0.999999)
     return parser.parse_args()
 
 
@@ -224,6 +225,12 @@ def main() -> None:
         raise SystemExit(
             f"Final relative RMS {final_relative_rms} exceeds "
             f"{args.max_relative_rms}"
+        )
+    if max(worst_block_diff, final_diff) > args.max_abs_diff:
+        raise SystemExit(
+            f"Maximum absolute difference "
+            f"{max(worst_block_diff, final_diff)} exceeds "
+            f"{args.max_abs_diff}"
         )
     if min(worst_cosine, final_cosine) < args.min_cosine:
         raise SystemExit(

@@ -71,14 +71,19 @@ class TinyJointVideoExpert(nn.Module):
         return output
 
 
-def make_model(first_latent_value=1.0, *, vae=True):
+def make_model(
+    first_latent_value=1.0,
+    *,
+    vae=True,
+    torch_dtype=torch.float32,
+):
     return FastWAMH3(
         video_expert=TinyJointVideoExpert(),
         action_expert=TinyActionExpert(),
         vae=TinyVAE(first_latent_value) if vae else None,
         text_conditioner=None,
         device="cpu",
-        torch_dtype=torch.float32,
+        torch_dtype=torch_dtype,
         video_train_shift=12.0,
         video_infer_shift=12.0,
         video_num_train_timesteps=1000,
@@ -135,6 +140,48 @@ def test_cache_only_h3_train_mode_allows_absent_frozen_encoders():
     assert returned is model
     assert model.video_expert.training
     assert model.action_expert.training
+
+
+def test_cache_only_h3_eval_and_train_modes_allow_absent_vae():
+    model = make_model(vae=False)
+
+    model.eval()
+    assert not model.video_expert.training
+    assert not model.action_expert.training
+
+    model.train()
+    assert not model.video_expert.training
+    assert model.action_expert.training
+
+
+def test_bf16_training_keeps_video_fp32_and_action_bf16():
+    model = make_model(vae=False, torch_dtype=torch.bfloat16)
+    sample = make_sample()
+    sample.update(
+        {
+            "video_posterior_mean": torch.full(
+                (1, 2, 2, 2, 2), 1.001, dtype=torch.float32
+            ),
+            "video_posterior_logvar": torch.full(
+                (1, 2, 2, 2, 2), -100.0, dtype=torch.float32
+            ),
+            "clean_keyframe_latents": torch.full(
+                (1, 2, 1, 2, 2), 1.001, dtype=torch.float32
+            ),
+        }
+    )
+
+    deterministic_training_loss(model, sample)
+    inputs = model.video_expert.last_inputs
+
+    assert inputs["noisy_video_latents"].dtype == torch.float32
+    assert inputs["clean_keyframe_latents"].dtype == torch.float32
+    assert inputs["noisy_action_tokens"].dtype == torch.bfloat16
+    assert inputs["state_tokens"].dtype == torch.bfloat16
+    assert not torch.equal(
+        inputs["noisy_video_latents"],
+        inputs["noisy_video_latents"].to(torch.bfloat16).float(),
+    )
 
 
 def test_training_encodes_full_video_once_and_keyframe_separately():

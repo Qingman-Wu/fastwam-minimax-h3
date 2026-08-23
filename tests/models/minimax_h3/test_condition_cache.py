@@ -1,16 +1,21 @@
-import hashlib
 import json
 
 import pytest
 import torch
 
 from fastwam.datasets.h3_condition_cache import (
+    H3_REFINED_CACHE_SUFFIX,
+    build_h3_refined_cache_manifest,
     collate_h3_condition_samples,
     h3_condition_cache_path,
+    h3_condition_tensor_digest,
+    h3_refined_cache_key,
     initialize_h3_condition_cache,
+    initialize_h3_refined_condition_cache,
     load_h3_condition_cache,
     load_h3_condition_cache_file,
     save_h3_condition_cache,
+    save_h3_refined_condition_cache_file,
 )
 from fastwam.models.minimax_h3.text_encoder import (
     H3_QWEN_ENCODER_SIGNATURE,
@@ -195,53 +200,44 @@ def test_h3_condition_collate_pads_variable_qwen_lengths_without_valid_padding()
     assert torch.equal(batch["prompt_embeds"][0, 2], torch.zeros(5120))
 
 
-def test_post_refiner_cache_requires_bfloat16_and_content_checksum(tmp_path):
+def _make_refined_cache(tmp_path):
     source_manifest = initialize_h3_condition_cache(
         tmp_path / "source",
         qwen_checkpoint_fingerprint="sha256:qwen-a",
         processor_fingerprint="sha256:processor-a",
     )
-    refined_dir = tmp_path / "refined"
-    refined_dir.mkdir()
-    manifest = {
-        "schema_version": 4,
-        "source_manifest": source_manifest,
-        "source_manifest_sha256": "sha256:source",
-        "refiner_fingerprint": "sha256:refiner",
-        "refiner_artifact_stat_signature": "sha256:refiner-stat",
-        "refiner_implementation_signature": (
-            H3_CONDITION_REFINER_IMPLEMENTATION_SIGNATURE
-        ),
-        "qwen_weight_shards_fingerprint": "sha256:qwen-shards",
-        "qwen_weight_shards_stat_signature": "sha256:qwen-stat",
-        "qwen_encoder_signature": H3_QWEN_ENCODER_SIGNATURE,
-        "qwen_presentation_signature": H3_QWEN_PRESENTATION_SIGNATURE,
-        "embedding_width": 5376,
-        "embedding_dtype": "torch.bfloat16",
-        "implementation_signature": "fastwam-h3-post-refiner-v3",
-    }
-    (refined_dir / "h3-post-refiner-cache-manifest.json").write_text(
-        json.dumps(manifest)
+    manifest = build_h3_refined_cache_manifest(
+        source_manifest=source_manifest,
+        source_manifest_sha256="sha256:source",
+        refiner_fingerprint="sha256:refiner",
+        refiner_artifact_stat_signature="sha256:refiner-stat",
+        qwen_weight_shards_fingerprint="sha256:qwen-shards",
+        qwen_weight_shards_stat_signature="sha256:qwen-stat",
     )
+    refined_dir = tmp_path / "refined"
+    initialize_h3_refined_condition_cache(refined_dir, manifest)
     embeddings = torch.randn(2, 5376, dtype=torch.bfloat16)
     tags = torch.tensor([0, 1])
-    digest = hashlib.sha256()
-    for tensor in (embeddings, tags):
-        value = tensor.contiguous()
-        digest.update(str(value.dtype).encode())
-        digest.update(str(tuple(value.shape)).encode())
-        digest.update(memoryview(value.view(torch.uint8).numpy()))
-    path = refined_dir / "sample.h3-post-refiner-v4.pt"
-    torch.save(
-        {
-            "schema_version": 4,
-            "refiner_fingerprint": "sha256:refiner",
-            "prompt_embeds": embeddings,
-            "prompt_token_tags": tags,
-            "payload_sha256": f"sha256:{digest.hexdigest()}",
-        },
+    source_key = "a" * 64
+    cache_key = h3_refined_cache_key(source_key, manifest)
+    path = refined_dir / f"{cache_key}{H3_REFINED_CACHE_SUFFIX}"
+    save_h3_refined_condition_cache_file(
         path,
+        manifest=manifest,
+        source_cache_key=source_key,
+        source_mode="schema3-reuse",
+        source_filename=f"{source_key}.h3-qwen-prenorm-layer50-v3.pt",
+        source_tensor_sha256=h3_condition_tensor_digest(
+            torch.randn(2, 5120), tags
+        ),
+        embeddings=embeddings,
+        token_tags=tags,
     )
+    return refined_dir, path, manifest
+
+
+def test_post_refiner_cache_requires_bfloat16_and_content_checksum(tmp_path):
+    _, path, manifest = _make_refined_cache(tmp_path)
 
     loaded = load_h3_condition_cache_file(path, manifest=manifest)
     assert loaded["prompt_embeds"].shape == (2, 5376)
@@ -251,3 +247,25 @@ def test_post_refiner_cache_requires_bfloat16_and_content_checksum(tmp_path):
     torch.save(payload, path)
     with pytest.raises(ValueError, match="checksum"):
         load_h3_condition_cache_file(path, manifest=manifest)
+
+
+def test_post_refiner_cache_rejects_renamed_payload(tmp_path):
+    _, path, manifest = _make_refined_cache(tmp_path)
+    renamed = path.with_name(f"{'b' * 64}{H3_REFINED_CACHE_SUFFIX}")
+    path.rename(renamed)
+
+    with pytest.raises(ValueError, match="schema"):
+        load_h3_condition_cache_file(renamed, manifest=manifest)
+
+
+def test_post_refiner_cache_rejects_legacy_schema4_manifest(tmp_path):
+    refined_dir = tmp_path / "legacy"
+    refined_dir.mkdir()
+    (refined_dir / "h3-post-refiner-cache-manifest.json").write_text(
+        json.dumps({"schema_version": 4})
+    )
+
+    with pytest.raises(ValueError, match="manifest"):
+        h3_condition_cache_path(
+            refined_dir, torch.zeros(3, 4, 4), "legacy"
+        )

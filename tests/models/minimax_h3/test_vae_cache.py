@@ -13,7 +13,7 @@ from fastwam.models.minimax_h3.video_vae import MiniMaxH3VAEAdapter
 
 def test_h3_vae_cache_round_trip_and_checksum(tmp_path):
     initialize_h3_vae_cache(tmp_path, vae_fingerprint="sha256:vae")
-    video = torch.zeros(3, 5, 8, 8)
+    video = torch.zeros(3, 5, 32, 32)
     keyframe = torch.randn(24, 1, 2, 2)
     mean = torch.randn(24, 2, 2, 2)
     logvar = torch.randn(24, 2, 2, 2)
@@ -36,6 +36,37 @@ def test_h3_vae_cache_round_trip_and_checksum(tmp_path):
     torch.save(payload, path)
     with pytest.raises(ValueError, match="checksum"):
         load_h3_vae_cache(tmp_path, video=video)
+
+
+@pytest.mark.parametrize(
+    ("video_shape", "keyframe_shape", "posterior_shape", "message"),
+    [
+        ((3, 5, 32, 32), (23, 1, 2, 2), (24, 2, 2, 2), "keyframe shape"),
+        ((3, 5, 32, 32), (24, 1, 2, 2), (24, 3, 2, 2), "posterior shape"),
+        ((3, 22, 32, 32), (24, 1, 2, 2), (24, 2, 2, 2), "posterior shape"),
+        ((3, 5, 48, 32), (24, 1, 2, 2), (24, 2, 2, 2), "keyframe shape"),
+    ],
+)
+def test_h3_vae_cache_rejects_wrong_latent_contract(
+    tmp_path,
+    video_shape,
+    keyframe_shape,
+    posterior_shape,
+    message,
+):
+    initialize_h3_vae_cache(tmp_path, vae_fingerprint="sha256:vae")
+    video = torch.zeros(video_shape)
+    keyframe = torch.zeros(keyframe_shape)
+    mean = torch.zeros(posterior_shape)
+
+    with pytest.raises(ValueError, match=message):
+        save_h3_vae_cache(
+            tmp_path,
+            video=video,
+            clean_keyframe_latents=keyframe,
+            video_posterior_mean=mean,
+            video_posterior_logvar=torch.zeros_like(mean),
+        )
 
 
 def test_h3_vae_digest_hashes_logical_slice_not_shared_storage():

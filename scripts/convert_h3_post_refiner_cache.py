@@ -6,25 +6,28 @@ import argparse
 import hashlib
 import json
 import os
-import uuid
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 
-from fastwam.datasets.h3_condition_cache import load_h3_condition_cache_file
-from fastwam.models.minimax_h3.text_encoder import (
-    H3_QWEN_ENCODER_SIGNATURE,
-    H3_QWEN_PRESENTATION_SIGNATURE,
-    h3_qwen_artifact_fingerprints,
+from fastwam.datasets.h3_condition_cache import (
+    H3_REFINED_CACHE_SCHEMA_VERSION,
+    H3_REFINED_CACHE_SUFFIX,
+    _load_cache_manifest,
+    build_h3_refined_cache_manifest,
+    h3_condition_tensor_digest,
+    h3_refined_cache_key,
+    initialize_h3_refined_condition_cache,
+    load_h3_condition_cache_file,
+    save_h3_refined_condition_cache_file,
 )
-from fastwam.models.minimax_h3.video_dit import (
-    H3_CONDITION_REFINER_IMPLEMENTATION_SIGNATURE,
-    load_h3_condition_refiner,
-)
+from fastwam.models.minimax_h3.text_encoder import h3_qwen_artifact_fingerprints
+from fastwam.models.minimax_h3.video_dit import load_h3_condition_refiner
 
 
-SCHEMA_VERSION = 4
-OUTPUT_SUFFIX = ".h3-post-refiner-v4.pt"
+SCHEMA_VERSION = H3_REFINED_CACHE_SCHEMA_VERSION
+OUTPUT_SUFFIX = H3_REFINED_CACHE_SUFFIX
 
 
 def _sha256_file(path: Path) -> str:
@@ -32,16 +35,6 @@ def _sha256_file(path: Path) -> str:
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
             digest.update(chunk)
-    return f"sha256:{digest.hexdigest()}"
-
-
-def _tensor_digest(embeddings: torch.Tensor, tags: torch.Tensor) -> str:
-    digest = hashlib.sha256()
-    for tensor in (embeddings, tags):
-        value = tensor.detach().cpu().contiguous()
-        digest.update(str(value.dtype).encode())
-        digest.update(str(tuple(value.shape)).encode())
-        digest.update(memoryview(value.view(torch.uint8).numpy()))
     return f"sha256:{digest.hexdigest()}"
 
 
@@ -92,7 +85,9 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     source_manifest_path = args.source_dir / "h3-qwen-cache-manifest.json"
-    source_manifest = json.loads(source_manifest_path.read_text())
+    source_manifest = _load_cache_manifest(args.source_dir)
+    if source_manifest.get("schema_version") != 3:
+        raise ValueError("Post-Refiner conversion requires a schema-3 source cache")
     source_files = sorted(
         args.source_dir.glob("*.h3-qwen-prenorm-layer50-v3.pt")
     )
@@ -105,27 +100,17 @@ def main() -> None:
         raise ValueError(f"Invalid rank/world_size: {rank}/{world_size}")
     if args.batch_size <= 0:
         raise ValueError("--batch-size must be positive")
+    if world_size > 1 and not dist.is_initialized():
+        torch.cuda.set_device(local_rank)
+        dist.init_process_group(backend="nccl", init_method="env://")
     source_files = source_files[rank::world_size]
     if not source_files:
         raise FileNotFoundError(
             f"No schema-3 cache files assigned to rank {rank} in {args.source_dir}"
         )
 
-    args.output_dir.mkdir(parents=True, exist_ok=True)
-    manifest_path = args.output_dir / "h3-post-refiner-cache-manifest.json"
-    existing_manifest = (
-        json.loads(manifest_path.read_text()) if manifest_path.exists() else None
-    )
     refiner_paths = _refiner_artifact_paths(args.transformer_dir)
-    if existing_manifest is not None:
-        refiner_fingerprint = existing_manifest["refiner_fingerprint"]
-        qwen_weight_shards_fingerprint = existing_manifest[
-            "qwen_weight_shards_fingerprint"
-        ]
-        qwen_weight_shards_stat_signature = existing_manifest[
-            "qwen_weight_shards_stat_signature"
-        ]
-    elif rank == 0:
+    if rank == 0:
         refiner_fingerprint = _refiner_fingerprint(args.transformer_dir)
         qwen_fingerprints = h3_qwen_artifact_fingerprints(
             args.transformer_dir.parent, include_weight_shards=True
@@ -136,38 +121,22 @@ def main() -> None:
         qwen_weight_shards_stat_signature = qwen_fingerprints[
             "qwen_weight_shards_stat_signature"
         ]
-    else:
-        raise RuntimeError(
-            "Rank 0 must initialize the post-Refiner manifest before "
-            "multi-process conversion starts"
+        manifest = build_h3_refined_cache_manifest(
+            source_manifest=source_manifest,
+            source_manifest_sha256=_sha256_file(source_manifest_path),
+            refiner_fingerprint=refiner_fingerprint,
+            refiner_artifact_stat_signature=_artifact_stat_signature(
+                refiner_paths
+            ),
+            qwen_weight_shards_fingerprint=qwen_weight_shards_fingerprint,
+            qwen_weight_shards_stat_signature=(
+                qwen_weight_shards_stat_signature
+            ),
         )
-    manifest = {
-        "schema_version": SCHEMA_VERSION,
-        "source_manifest": source_manifest,
-        "source_manifest_sha256": _sha256_file(source_manifest_path),
-        "refiner_fingerprint": refiner_fingerprint,
-        "refiner_artifact_stat_signature": _artifact_stat_signature(refiner_paths),
-        "refiner_implementation_signature": (
-            H3_CONDITION_REFINER_IMPLEMENTATION_SIGNATURE
-        ),
-        "qwen_weight_shards_fingerprint": qwen_weight_shards_fingerprint,
-        "qwen_weight_shards_stat_signature": (
-            qwen_weight_shards_stat_signature
-        ),
-        "qwen_encoder_signature": H3_QWEN_ENCODER_SIGNATURE,
-        "qwen_presentation_signature": H3_QWEN_PRESENTATION_SIGNATURE,
-        "embedding_width": 5376,
-        "embedding_dtype": "torch.bfloat16",
-        "implementation_signature": "fastwam-h3-post-refiner-v3",
-    }
-    if manifest_path.exists() and json.loads(manifest_path.read_text()) != manifest:
-        if not args.overwrite:
-            raise ValueError("Existing post-Refiner manifest is incompatible")
-    temporary_manifest = manifest_path.with_name(
-        f".{manifest_path.name}.tmp.{uuid.uuid4().hex}"
-    )
-    temporary_manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-    os.replace(temporary_manifest, manifest_path)
+        initialize_h3_refined_condition_cache(args.output_dir, manifest)
+    if dist.is_initialized():
+        dist.barrier()
+    manifest = _load_cache_manifest(args.output_dir)
 
     refiner = load_h3_condition_refiner(
         args.transformer_dir,
@@ -184,11 +153,35 @@ def main() -> None:
     for start in range(0, len(source_files), args.batch_size):
         pending = []
         for source_path in source_files[start : start + args.batch_size]:
-            digest_name = source_path.name.split(".", 1)[0]
-            output_path = args.output_dir / f"{digest_name}{OUTPUT_SUFFIX}"
+            source_cache_key = source_path.name.split(".", 1)[0]
+            cache_key = h3_refined_cache_key(source_cache_key, manifest)
+            output_path = args.output_dir / f"{cache_key}{OUTPUT_SUFFIX}"
+            source = load_h3_condition_cache_file(
+                source_path, manifest=source_manifest
+            )
+            embeddings = source["prompt_embeds"]
+            tags = source["prompt_token_tags"]
+            source_tensor_sha256 = h3_condition_tensor_digest(
+                embeddings, tags
+            )
             if output_path.exists() and not args.overwrite:
                 try:
-                    load_h3_condition_cache_file(output_path, manifest=manifest)
+                    load_h3_condition_cache_file(
+                        output_path, manifest=manifest
+                    )
+                    output_payload = torch.load(
+                        output_path,
+                        map_location="cpu",
+                        weights_only=True,
+                    )
+                    if (
+                        output_payload.get("source_tensor_sha256")
+                        != source_tensor_sha256
+                    ):
+                        raise ValueError(
+                            "cached target source digest does not match "
+                            "the current schema-3 source tensor"
+                        )
                 except (KeyError, RuntimeError, ValueError) as error:
                     print(
                         f"rank={rank} regenerating invalid cache "
@@ -198,43 +191,49 @@ def main() -> None:
                 else:
                     skipped += 1
                     continue
-            source = torch.load(source_path, map_location="cpu", weights_only=True)
-            embeddings = source["prompt_embeds"]
-            tags = source["prompt_token_tags"].to(torch.long)
-            if embeddings.ndim != 2 or embeddings.shape[-1] != 5120:
-                raise ValueError(f"Invalid source embedding shape in {source_path}")
-            pending.append((source_path, output_path, embeddings, tags))
+            pending.append(
+                (
+                    source_path,
+                    source_cache_key,
+                    output_path,
+                    embeddings,
+                    tags,
+                    source_tensor_sha256,
+                )
+            )
         if not pending:
             continue
-        lengths = [item[2].shape[0] for item in pending]
+        lengths = [item[3].shape[0] for item in pending]
         offsets = [0]
         for length in lengths:
             offsets.append(offsets[-1] + int(length))
-        packed = torch.cat([item[2] for item in pending]).to(device)
+        packed = torch.cat([item[3] for item in pending]).to(device)
         cu = torch.tensor(offsets, device=device, dtype=torch.int32)
         refined_packed = refiner(packed, cu).to(torch.bfloat16).cpu()
-        for item_index, (source_path, output_path, _, tags) in enumerate(pending):
+        for item_index, item in enumerate(pending):
+            (
+                source_path,
+                source_cache_key,
+                output_path,
+                _,
+                tags,
+                source_tensor_sha256,
+            ) = item
             # A contiguous slice can still share the full packed batch storage.
             # Clone so torch.save writes only this sample, not the ~128x batch.
             refined = refined_packed[
                 offsets[item_index] : offsets[item_index + 1]
             ].clone()
-            payload = {
-                "schema_version": SCHEMA_VERSION,
-                "source_filename": source_path.name,
-                "source_tensor_sha256": _tensor_digest(
-                    pending[item_index][2], tags
-                ),
-                "refiner_fingerprint": refiner_fingerprint,
-                "prompt_embeds": refined,
-                "prompt_token_tags": tags.cpu(),
-                "payload_sha256": _tensor_digest(refined, tags),
-            }
-            temporary = output_path.with_name(
-                f".{output_path.name}.tmp.{uuid.uuid4().hex}"
+            save_h3_refined_condition_cache_file(
+                output_path,
+                manifest=manifest,
+                source_cache_key=source_cache_key,
+                source_mode="schema3-reuse",
+                source_filename=source_path.name,
+                source_tensor_sha256=source_tensor_sha256,
+                embeddings=refined,
+                token_tags=tags,
             )
-            torch.save(payload, temporary)
-            os.replace(temporary, output_path)
             written += 1
         if written and written % max(args.batch_size * 20, 100) == 0:
             print(

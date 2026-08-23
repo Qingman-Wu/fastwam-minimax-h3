@@ -184,12 +184,21 @@ def test_h3_loader_preserves_checkpoint_parameter_dtypes(tmp_path):
 
     assert loaded.video_patch_proj.weight.dtype == torch.float32
     assert loaded.condition_proj.weight.dtype == torch.bfloat16
-    patches = loaded.project_video_patches(torch.randn(1, 2, 8, dtype=torch.bfloat16))
+    projected_input_dtypes = []
+    hook = loaded.video_patch_proj.register_forward_pre_hook(
+        lambda _module, inputs: projected_input_dtypes.append(inputs[0].dtype)
+    )
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        patches = loaded.project_video_patches(
+            torch.randn(1, 2, 8, dtype=torch.float32)
+        )
+    hook.remove()
     time = loaded.time_embedder(torch.tensor([500.0]), torch.bfloat16)
     logits = loaded.final_layer(
         torch.randn(1, 2, 12, dtype=torch.bfloat16), time
     )
     assert patches.dtype == torch.bfloat16
+    assert projected_input_dtypes == [torch.float32]
     assert time.dtype == torch.float32
     assert logits.dtype == torch.float32
     embeddings = torch.randn(4, 5, dtype=torch.bfloat16)

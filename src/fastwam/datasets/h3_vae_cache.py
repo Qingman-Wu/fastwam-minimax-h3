@@ -14,7 +14,7 @@ import torch
 
 H3_VAE_CACHE_SCHEMA_VERSION = 1
 H3_VAE_CACHE_MANIFEST = "h3-vae-cache-manifest.json"
-H3_VAE_IMPLEMENTATION_SIGNATURE = "fastwam-h3-vae-fp32-v2"
+H3_VAE_IMPLEMENTATION_SIGNATURE = "fastwam-h3-vae-fp32-v3"
 H3_VAE_PIXEL_CONTRACT = (
     "dataset-fp32-minus1-plus1:to-0-1:released-transform-tensor"
 )
@@ -25,6 +25,53 @@ H3_VAE_CACHE_KEYS = (
     "video_posterior_mean",
     "video_posterior_logvar",
 )
+
+
+def _expected_h3_vae_shapes(
+    video: torch.Tensor,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    if video.ndim != 4 or video.shape[0] != 3:
+        raise ValueError(f"H3 VAE cache video must be [3,T,H,W], got {video.shape}")
+    _, frames, height, width = video.shape
+    if frames < 5 or (frames - 5) % 17:
+        raise ValueError(f"H3 VAE cache frame count must be 5+17k, got {frames}")
+    if height % 16 or width % 16:
+        raise ValueError(
+            f"H3 VAE cache spatial dimensions must be divisible by 16, "
+            f"got {(height, width)}"
+        )
+    latent_t = 2 + 5 * ((frames - 5) // 17)
+    spatial = (height // 16, width // 16)
+    return (24, 1, *spatial), (24, latent_t, *spatial)
+
+
+def _validate_h3_vae_tensors(
+    video: torch.Tensor,
+    tensors: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    *,
+    path: Path | None = None,
+) -> None:
+    expected_keyframe, expected_posterior = _expected_h3_vae_shapes(video)
+    keyframe, mean, logvar = tensors
+    location = "" if path is None else f": {path}"
+    if any(
+        not isinstance(tensor, torch.Tensor)
+        or tensor.dtype != torch.float32
+        or tensor.ndim != 4
+        or not torch.isfinite(tensor).all()
+        for tensor in tensors
+    ):
+        raise ValueError(f"Invalid H3 VAE cache tensors{location}")
+    if tuple(keyframe.shape) != expected_keyframe:
+        raise ValueError(
+            f"Invalid H3 VAE keyframe shape {tuple(keyframe.shape)}, "
+            f"expected {expected_keyframe}{location}"
+        )
+    if tuple(mean.shape) != expected_posterior or mean.shape != logvar.shape:
+        raise ValueError(
+            f"Invalid H3 VAE posterior shape {tuple(mean.shape)}/"
+            f"{tuple(logvar.shape)}, expected {expected_posterior}{location}"
+        )
 
 
 def _tensor_digest(*tensors: torch.Tensor) -> str:
@@ -129,6 +176,7 @@ def save_h3_vae_cache(
         video_posterior_mean.detach().cpu().float().contiguous(),
         video_posterior_logvar.detach().cpu().float().contiguous(),
     )
+    _validate_h3_vae_tensors(video, tensors)
     path = h3_vae_cache_path(cache_dir, video)
     payload = {
         "schema_version": H3_VAE_CACHE_SCHEMA_VERSION,
@@ -162,17 +210,7 @@ def load_h3_vae_cache(
     ):
         raise ValueError(f"Incompatible H3 VAE cache payload: {path}")
     tensors = tuple(payload[key] for key in H3_VAE_CACHE_KEYS)
-    if any(
-        not isinstance(tensor, torch.Tensor)
-        or tensor.dtype != torch.float32
-        or tensor.ndim != 4
-        or not torch.isfinite(tensor).all()
-        for tensor in tensors
-    ):
-        raise ValueError(f"Invalid H3 VAE cache tensors: {path}")
-    keyframe, mean, logvar = tensors
-    if keyframe.shape[1] != 1 or mean.shape != logvar.shape:
-        raise ValueError(f"Invalid H3 VAE cache temporal shapes: {path}")
+    _validate_h3_vae_tensors(video, tensors, path=path)
     if payload.get("payload_sha256") != _tensor_digest(*tensors):
         raise ValueError(f"H3 VAE cache checksum mismatch: {path}")
     return dict(zip(H3_VAE_CACHE_KEYS, tensors, strict=True))
