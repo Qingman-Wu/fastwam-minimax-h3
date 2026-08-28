@@ -19,6 +19,10 @@ import hydra
 from hydra.utils import instantiate
 from omegaconf import DictConfig
 
+from fastwam.datasets.h3_condition_cache import (
+    H3_REFINED_CACHE_SCHEMA_VERSION,
+    _load_cache_manifest,
+)
 from fastwam.runtime import (
     _mixed_precision_to_model_dtype,
     _normalize_mixed_precision,
@@ -42,7 +46,10 @@ def _validate_request(
     if int(num_samples) < 2:
         raise ValueError("counterfactual evaluation requires at least 2 samples")
     values = [float(value) for value in progress_values]
-    if not values or any(value < 0.0 or value > 1.0 for value in values):
+    if not values or any(
+        not math.isfinite(value) or value < 0.0 or value > 1.0
+        for value in values
+    ):
         raise ValueError("every progress value must be inside [0, 1]")
     if checkpoint_path is None:
         if not allow_untrained_initialization:
@@ -55,6 +62,35 @@ def _validate_request(
             f"Counterfactual checkpoint not found: {checkpoint_path}"
         )
     return False
+
+
+def _validate_formal_checkpoint_payload(payload: dict[str, Any]) -> None:
+    step = payload.get("step")
+    valid = (
+        payload.get("schema_version") == 3
+        and payload.get("backbone") == "MiniMax-H3-FL2VA-Scheme-A"
+        and isinstance(step, int)
+        and not isinstance(step, bool)
+        and step > 0
+    )
+    if not valid:
+        raise ValueError(
+            "formal evaluation requires a trained Scheme-A checkpoint with "
+            "schema_version=3, backbone=MiniMax-H3-FL2VA-Scheme-A, and a "
+            "positive integer training step"
+        )
+
+
+def _validate_schema5_condition_cache(
+    cache_dir: str | Path,
+) -> dict[str, Any]:
+    manifest = _load_cache_manifest(cache_dir)
+    if manifest.get("schema_version") != H3_REFINED_CACHE_SCHEMA_VERSION:
+        raise ValueError(
+            "counterfactual evaluation requires a validated schema-5 "
+            f"condition cache, got schema_version={manifest.get('schema_version')}"
+        )
+    return manifest
 
 
 def _shuffled_partner_positions(num_samples) -> list[int]:
@@ -94,6 +130,9 @@ def _evaluate_variant_losses(
     action_noise,
     keyframe_noise,
     rng_seed,
+    sample_index=None,
+    shuffled_index=None,
+    progress=None,
 ) -> dict[str, float]:
     device = torch.device(model.device)
     cuda_devices = []
@@ -107,23 +146,30 @@ def _evaluate_variant_losses(
     for variant_name in ("real", "zero", "shuffled"):
         variant_sample = dict(sample)
         variant_sample["action"] = variants[variant_name]
-        with torch.random.fork_rng(devices=cuda_devices):
-            torch.manual_seed(int(rng_seed))
-            if device.type == "cuda":
-                torch.cuda.manual_seed_all(int(rng_seed))
-            _, metrics = model.training_loss(
-                variant_sample,
-                base_progress=base_progress,
-                video_noise=video_noise,
-                action_noise=action_noise,
-                keyframe_noise=keyframe_noise,
-            )
-        value = float(metrics["loss_video"])
-        if not math.isfinite(value):
-            raise ValueError(
-                f"non-finite video loss for variant {variant_name}"
-            )
-        losses[variant_name] = value
+        try:
+            with torch.random.fork_rng(devices=cuda_devices):
+                torch.manual_seed(int(rng_seed))
+                if device.type == "cuda":
+                    with torch.cuda.device(device):
+                        torch.cuda.manual_seed(int(rng_seed))
+                _, metrics = model.training_loss(
+                    variant_sample,
+                    base_progress=base_progress,
+                    video_noise=video_noise,
+                    action_noise=action_noise,
+                    keyframe_noise=keyframe_noise,
+                )
+            value = float(metrics["loss_video"])
+            if not math.isfinite(value):
+                raise ValueError("video loss is non-finite")
+            losses[variant_name] = value
+        except Exception as error:
+            raise RuntimeError(
+                "counterfactual variant failed: "
+                f"sample_index={sample_index}, "
+                f"shuffled_index={shuffled_index}, "
+                f"progress={progress}, variant={variant_name}"
+            ) from error
     return losses
 
 
@@ -275,20 +321,38 @@ def _load_selected_samples(dataset, num_samples: int) -> list[dict[str, Any]]:
     getter = getattr(dataset, "get_strict", None)
     if not callable(getter):
         getter = dataset.__getitem__
-    return [
-        dataset.collate_fn([getter(index)])
-        for index in range(int(num_samples))
-    ]
+    samples = []
+    for index in range(int(num_samples)):
+        try:
+            samples.append(dataset.collate_fn([getter(index)]))
+        except Exception as error:
+            raise RuntimeError(
+                f"failed to load counterfactual sample index={index}"
+            ) from error
+    return samples
 
 
-def _git_head() -> str | None:
-    completed = subprocess.run(
+def _git_provenance() -> dict[str, object]:
+    repo_root = Path(__file__).resolve().parents[1]
+    head = subprocess.run(
         ["git", "rev-parse", "HEAD"],
         check=False,
         capture_output=True,
         text=True,
+        cwd=repo_root,
     )
-    return completed.stdout.strip() if completed.returncode == 0 else None
+    status = subprocess.run(
+        ["git", "status", "--porcelain"],
+        check=False,
+        capture_output=True,
+        text=True,
+        cwd=repo_root,
+    )
+    return {
+        "commit": head.stdout.strip() if head.returncode == 0 else None,
+        "dirty": bool(status.stdout.strip()) if status.returncode == 0 else None,
+        "evaluator_sha256": _sha256_file(Path(__file__).resolve()),
+    }
 
 
 def _require_cache_only_sample(
@@ -370,6 +434,10 @@ def main(cfg: DictConfig) -> None:
             "counterfactual evaluation requires schema-5 condition and VAE "
             "cache directories"
         )
+    condition_cache_path = Path(str(condition_cache_value)).expanduser().resolve()
+    condition_cache_manifest = _validate_schema5_condition_cache(
+        condition_cache_path
+    )
 
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
@@ -389,6 +457,7 @@ def main(cfg: DictConfig) -> None:
     checkpoint_report = None
     if checkpoint_path is not None:
         payload = model.load_checkpoint(checkpoint_path)
+        _validate_formal_checkpoint_payload(payload)
         checkpoint_report = _checkpoint_metadata(checkpoint_path, payload)
         del payload
     model.eval()
@@ -447,6 +516,9 @@ def main(cfg: DictConfig) -> None:
                     action_noise=action_noise,
                     keyframe_noise=keyframe_noise,
                     rng_seed=comparison_seed,
+                    sample_index=sample_index,
+                    shuffled_index=shuffled_index,
+                    progress=progress,
                 )
             rows.append(
                 _build_result_row(
@@ -457,17 +529,24 @@ def main(cfg: DictConfig) -> None:
                 )
             )
 
+    git_provenance = _git_provenance()
     metadata = {
         "training_source_commit": TRAINING_SOURCE_COMMIT,
-        "evaluator_git_head": _git_head(),
+        "evaluator_git_head": git_provenance["commit"],
+        "evaluator_git_dirty": git_provenance["dirty"],
+        "evaluator_sha256": git_provenance["evaluator_sha256"],
         "checkpoint": checkpoint_report,
         "initialization_only": initialization_only,
         "base_h3_fingerprint": model.base_h3_fingerprint,
         "seed": seed,
         "progress_values": progress_values,
         "selected_indices": list(range(num_samples)),
-        "condition_cache_dir": str(
-            Path(str(condition_cache_value)).expanduser().resolve()
+        "condition_cache_dir": str(condition_cache_path),
+        "condition_cache_schema_version": condition_cache_manifest.get(
+            "schema_version"
+        ),
+        "condition_cache_manifest_fingerprint": condition_cache_manifest.get(
+            "manifest_fingerprint"
         ),
         "vae_cache_dir": str(
             Path(str(vae_cache_value)).expanduser().resolve()
