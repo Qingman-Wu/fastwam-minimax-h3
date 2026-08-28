@@ -942,7 +942,7 @@ test -f "$H3_INIT"
   "data.train.dataset_dirs=$H3_DATASETS" \
   "data.train.h3_condition_cache_dir=$H3_CACHE/condition_schema3" \
   "model.model_path=$H3_MODEL" \
-  +cache_batch_size=1 +max_samples=8 overwrite=false
+  +cache_batch_size=1 +max_samples=8 +overwrite=false
 
 "$H3_PY" scripts/convert_h3_post_refiner_cache.py \
   --source-dir "$H3_CACHE/condition_schema3" \
@@ -967,7 +967,7 @@ test -f "$H3_INIT"
   "data.train.dataset_dirs=$H3_DATASETS" \
   "model.model_path=$H3_MODEL" \
   "+vae_cache_dir=$H3_CACHE/vae_fp32_v3" \
-  +max_samples=8 overwrite=false
+  +max_samples=8 +overwrite=false
 ```
 
 - [ ] **Step 6: Run partial audits and inspect zero-error conditions**
