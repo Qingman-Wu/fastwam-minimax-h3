@@ -10,6 +10,7 @@ from scripts.eval_h3_action_counterfactual import (
     _build_result_row,
     _checkpoint_metadata,
     _evaluate_variant_losses,
+    _load_selected_samples,
     _shuffled_partner_positions,
     _summarize_rows,
     _validate_request,
@@ -176,3 +177,28 @@ def test_write_reports_creates_parseable_json_and_csv(tmp_path: Path):
     with csv_path.open() as handle:
         assert list(csv.DictReader(handle))[0]["sample_index"] == "0"
     assert not list(tmp_path.glob(".*.tmp.*"))
+
+
+class _TinyDataset:
+    def __len__(self):
+        return 3
+
+    def get_strict(self, index):
+        return {
+            "index": index,
+            "action": torch.full((2, 1), float(index)),
+        }
+
+    def collate_fn(self, samples):
+        sample = samples[0]
+        return {
+            "index": torch.tensor([sample["index"]]),
+            "action": sample["action"].unsqueeze(0),
+        }
+
+
+def test_load_selected_samples_uses_strict_first_n_and_collates():
+    samples = _load_selected_samples(_TinyDataset(), 2)
+
+    assert [int(sample["index"].item()) for sample in samples] == [0, 1]
+    assert all(sample["action"].shape == (1, 2, 1) for sample in samples)

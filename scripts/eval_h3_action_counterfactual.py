@@ -9,14 +9,28 @@ import json
 import math
 import os
 import statistics
+import subprocess
 import uuid
 from pathlib import Path
 from typing import Any, Sequence
 
 import torch
+import hydra
+from hydra.utils import instantiate
+from omegaconf import DictConfig
+
+from fastwam.runtime import (
+    _mixed_precision_to_model_dtype,
+    _normalize_mixed_precision,
+)
+from fastwam.utils.config_resolvers import register_default_resolvers
+from fastwam.utils.logging_config import setup_logging
 
 
 TRAINING_SOURCE_COMMIT = "2a2a90bcbf7b9f7c9262be9b44948618f2c68005"
+
+
+register_default_resolvers()
 
 
 def _validate_request(
@@ -250,3 +264,232 @@ def _write_reports(
     writer.writeheader()
     writer.writerows(rows)
     _atomic_write_text(csv_path, stream.getvalue())
+
+
+def _load_selected_samples(dataset, num_samples: int) -> list[dict[str, Any]]:
+    if int(num_samples) > len(dataset):
+        raise ValueError(
+            f"requested {num_samples} counterfactual samples from dataset of "
+            f"length {len(dataset)}"
+        )
+    getter = getattr(dataset, "get_strict", None)
+    if not callable(getter):
+        getter = dataset.__getitem__
+    return [
+        dataset.collate_fn([getter(index)])
+        for index in range(int(num_samples))
+    ]
+
+
+def _git_head() -> str | None:
+    completed = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    return completed.stdout.strip() if completed.returncode == 0 else None
+
+
+def _require_cache_only_sample(
+    sample: dict[str, Any],
+    sample_index: int,
+) -> None:
+    required = {
+        "video",
+        "action",
+        "proprio",
+        "prompt_embeds",
+        "prompt_token_tags",
+        "prompt_attention_mask",
+        "video_posterior_mean",
+        "video_posterior_logvar",
+        "clean_keyframe_latents",
+    }
+    missing = sorted(required - set(sample))
+    if missing:
+        raise KeyError(
+            f"counterfactual sample {sample_index} is missing cached keys: "
+            f"{missing}"
+        )
+
+
+@hydra.main(config_path="../configs", config_name="train", version_base="1.3")
+def main(cfg: DictConfig) -> None:
+    setup_logging()
+    eval_cfg = cfg.get("counterfactual_eval", {})
+    num_samples = int(eval_cfg.get("num_samples", 8))
+    progress_values = [
+        float(value)
+        for value in eval_cfg.get("progress_values", [0.25, 0.5, 0.75])
+    ]
+    seed = int(eval_cfg.get("seed", 42))
+    checkpoint_value = eval_cfg.get("checkpoint_path")
+    checkpoint_path = (
+        None
+        if checkpoint_value in (None, "")
+        else Path(str(checkpoint_value)).expanduser().resolve()
+    )
+    initialization_only = _validate_request(
+        num_samples,
+        progress_values,
+        checkpoint_path,
+        bool(eval_cfg.get("allow_untrained_initialization", False)),
+    )
+    output_json = Path(
+        str(
+            eval_cfg.get(
+                "output_json",
+                "artifacts/h3_action_counterfactual_report.json",
+            )
+        )
+    ).expanduser()
+    output_csv = Path(
+        str(
+            eval_cfg.get(
+                "output_csv",
+                "artifacts/h3_action_counterfactual_rows.csv",
+            )
+        )
+    ).expanduser()
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("H3 action counterfactual evaluation requires CUDA")
+    if bool(cfg.model.get("load_text_encoder", True)):
+        raise ValueError(
+            "counterfactual evaluation requires model.load_text_encoder=false"
+        )
+    if bool(cfg.model.get("load_vae", True)):
+        raise ValueError(
+            "counterfactual evaluation requires model.load_vae=false"
+        )
+    condition_cache_value = cfg.data.train.get("h3_condition_cache_dir")
+    vae_cache_value = cfg.data.train.get("h3_vae_cache_dir")
+    if condition_cache_value in (None, "") or vae_cache_value in (None, ""):
+        raise ValueError(
+            "counterfactual evaluation requires schema-5 condition and VAE "
+            "cache directories"
+        )
+
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    model_dtype = _mixed_precision_to_model_dtype(
+        _normalize_mixed_precision(cfg.mixed_precision)
+    )
+    dataset = instantiate(cfg.data.train)
+    samples = _load_selected_samples(dataset, num_samples)
+    for sample_index, sample in enumerate(samples):
+        _require_cache_only_sample(sample, sample_index)
+
+    model = instantiate(cfg.model, model_dtype=model_dtype, device=str(device))
+    if model.vae is not None or model.text_conditioner is not None:
+        raise RuntimeError(
+            "counterfactual model must use cache-only VAE/text conditions"
+        )
+    checkpoint_report = None
+    if checkpoint_path is not None:
+        payload = model.load_checkpoint(checkpoint_path)
+        checkpoint_report = _checkpoint_metadata(checkpoint_path, payload)
+        del payload
+    model.eval()
+
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.cuda.reset_peak_memory_stats(device)
+    partner_positions = _shuffled_partner_positions(num_samples)
+    rows: list[dict[str, object]] = []
+    autocast_enabled = model_dtype in {torch.float16, torch.bfloat16}
+    for sample_index, sample in enumerate(samples):
+        shuffled_index = partner_positions[sample_index]
+        variants = _build_action_variants(
+            sample["action"],
+            samples[shuffled_index]["action"],
+        )
+        for progress_position, progress in enumerate(progress_values):
+            comparison_seed = (
+                seed + sample_index * 1009 + progress_position * 9176
+            )
+            generator = torch.Generator(device="cpu").manual_seed(
+                comparison_seed
+            )
+            video_noise = torch.randn(
+                tuple(sample["video_posterior_mean"].shape),
+                generator=generator,
+                dtype=torch.float32,
+            ).to(device=device)
+            action_noise = torch.randn(
+                tuple(sample["action"].shape),
+                generator=generator,
+                dtype=torch.float32,
+            ).to(device=device, dtype=model_dtype)
+            keyframe_noise = torch.randn(
+                tuple(sample["clean_keyframe_latents"].shape),
+                generator=generator,
+                dtype=torch.float32,
+            ).to(device=device)
+            base_progress = torch.full(
+                (sample["action"].shape[0],),
+                progress,
+                device=device,
+                dtype=torch.float32,
+            )
+            with torch.autocast(
+                device_type="cuda",
+                dtype=model_dtype,
+                enabled=autocast_enabled,
+            ):
+                losses = _evaluate_variant_losses(
+                    model,
+                    sample,
+                    variants,
+                    base_progress=base_progress,
+                    video_noise=video_noise,
+                    action_noise=action_noise,
+                    keyframe_noise=keyframe_noise,
+                    rng_seed=comparison_seed,
+                )
+            rows.append(
+                _build_result_row(
+                    sample_index,
+                    shuffled_index,
+                    progress,
+                    losses,
+                )
+            )
+
+    metadata = {
+        "training_source_commit": TRAINING_SOURCE_COMMIT,
+        "evaluator_git_head": _git_head(),
+        "checkpoint": checkpoint_report,
+        "initialization_only": initialization_only,
+        "base_h3_fingerprint": model.base_h3_fingerprint,
+        "seed": seed,
+        "progress_values": progress_values,
+        "selected_indices": list(range(num_samples)),
+        "condition_cache_dir": str(
+            Path(str(condition_cache_value)).expanduser().resolve()
+        ),
+        "vae_cache_dir": str(
+            Path(str(vae_cache_value)).expanduser().resolve()
+        ),
+        "peak_allocated_gib": (
+            torch.cuda.max_memory_allocated(device) / (1024**3)
+        ),
+        "peak_reserved_gib": (
+            torch.cuda.max_memory_reserved(device) / (1024**3)
+        ),
+    }
+    report: dict[str, object] = {
+        "schema_version": 1,
+        "metadata": metadata,
+        "summary": _summarize_rows(rows),
+        "rows": rows,
+    }
+    _write_reports(output_json, output_csv, report, rows)
+    print(json.dumps(report["summary"], indent=2, sort_keys=True))
+    print(f"Wrote counterfactual JSON to {output_json}")
+    print(f"Wrote counterfactual CSV to {output_csv}")
+
+
+if __name__ == "__main__":
+    main()
