@@ -2,8 +2,16 @@
 
 from __future__ import annotations
 
+import csv
+import hashlib
+import io
+import json
 import math
+import os
+import statistics
+import uuid
 from pathlib import Path
+from typing import Any, Sequence
 
 import torch
 
@@ -103,3 +111,142 @@ def _evaluate_variant_losses(
             )
         losses[variant_name] = value
     return losses
+
+
+def _build_result_row(
+    sample_index: int,
+    shuffled_index: int,
+    progress: float,
+    losses: dict[str, float],
+) -> dict[str, object]:
+    real_loss = float(losses["real"])
+    zero_loss = float(losses["zero"])
+    shuffled_loss = float(losses["shuffled"])
+    values = (real_loss, zero_loss, shuffled_loss, float(progress))
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError("counterfactual result contains a non-finite value")
+    zero_margin = zero_loss - real_loss
+    shuffled_margin = shuffled_loss - real_loss
+    denominator = max(real_loss, 1e-12)
+    return {
+        "sample_index": int(sample_index),
+        "shuffled_index": int(shuffled_index),
+        "progress": float(progress),
+        "loss_video_real": real_loss,
+        "loss_video_zero": zero_loss,
+        "loss_video_shuffled": shuffled_loss,
+        "zero_margin": zero_margin,
+        "shuffled_margin": shuffled_margin,
+        "zero_relative_margin": zero_margin / denominator,
+        "shuffled_relative_margin": shuffled_margin / denominator,
+        "real_beats_zero": real_loss < zero_loss,
+        "real_beats_shuffled": real_loss < shuffled_loss,
+    }
+
+
+def _summarize_group(
+    rows: Sequence[dict[str, object]],
+) -> dict[str, object]:
+    if not rows:
+        raise ValueError("cannot summarize an empty counterfactual result group")
+
+    def values(key: str) -> list[float]:
+        result = [float(row[key]) for row in rows]
+        if not all(math.isfinite(value) for value in result):
+            raise ValueError(
+                f"counterfactual summary input {key} is non-finite"
+            )
+        return result
+
+    summary: dict[str, object] = {"row_count": len(rows)}
+    for key in (
+        "zero_margin",
+        "shuffled_margin",
+        "zero_relative_margin",
+        "shuffled_relative_margin",
+    ):
+        metric_values = values(key)
+        summary[f"{key}_mean"] = statistics.mean(metric_values)
+        summary[f"{key}_median"] = statistics.median(metric_values)
+    summary["real_beats_zero_rate"] = statistics.mean(
+        float(bool(row["real_beats_zero"])) for row in rows
+    )
+    summary["real_beats_shuffled_rate"] = statistics.mean(
+        float(bool(row["real_beats_shuffled"])) for row in rows
+    )
+    return summary
+
+
+def _summarize_rows(
+    rows: Sequence[dict[str, object]],
+) -> dict[str, object]:
+    if not rows:
+        raise ValueError("cannot summarize empty counterfactual results")
+    progress_values = sorted({float(row["progress"]) for row in rows})
+    return {
+        "overall": _summarize_group(rows),
+        "by_progress": {
+            f"{progress:g}": _summarize_group(
+                [
+                    row
+                    for row in rows
+                    if float(row["progress"]) == progress
+                ]
+            )
+            for progress in progress_values
+        },
+    }
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(8 * 1024 * 1024):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _checkpoint_metadata(
+    path: Path,
+    payload: dict[str, Any],
+) -> dict[str, object]:
+    return {
+        "path": str(path.resolve()),
+        "size_bytes": int(path.stat().st_size),
+        "sha256": _sha256_file(path),
+        "schema_version": payload.get("schema_version"),
+        "step": payload.get("step"),
+        "backbone": payload.get("backbone"),
+        "base_h3_fingerprint": payload.get("h3_lora_config", {}).get(
+            "base_h3_fingerprint"
+        ),
+    }
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp.{uuid.uuid4().hex}")
+    try:
+        temporary.write_text(text, encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _write_reports(
+    json_path: Path,
+    csv_path: Path,
+    report: dict[str, object],
+    rows: Sequence[dict[str, object]],
+) -> None:
+    if not rows:
+        raise ValueError("cannot write an empty counterfactual report")
+    _atomic_write_text(
+        json_path,
+        json.dumps(report, indent=2, sort_keys=True) + "\n",
+    )
+    stream = io.StringIO(newline="")
+    writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+    writer.writeheader()
+    writer.writerows(rows)
+    _atomic_write_text(csv_path, stream.getvalue())
