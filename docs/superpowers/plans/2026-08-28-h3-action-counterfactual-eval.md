@@ -925,7 +925,12 @@ export H3_INIT="$H3_ROOT/FastWAM-H3-scheme-a-verify/checkpoints/H3ActionDiT_vide
 export H3_CACHE="$H3_ROOT/h3_action_eval_cache"
 export H3_ART="$H3_ROOT/h3_action_eval_artifacts"
 export H3_DATASETS="[$H3_DATA/libero_spatial_no_noops_lerobot,$H3_DATA/libero_object_no_noops_lerobot,$H3_DATA/libero_goal_no_noops_lerobot,$H3_DATA/libero_10_no_noops_lerobot]"
-mkdir -p "$H3_CACHE" "$H3_ART"
+# The 100-GiB HOME mount is full on this pod. Hugging Face datasets must build
+# their local parquet cache on HDD_POOL instead of the default ~/.cache path.
+export XDG_CACHE_HOME="$H3_ROOT/.cache"
+export HF_HOME="$H3_ROOT/.cache/huggingface"
+export HF_DATASETS_CACHE="$HF_HOME/datasets"
+mkdir -p "$H3_CACHE" "$H3_ART" "$HF_DATASETS_CACHE"
 test -f "$H3_INIT"
 ```
 
