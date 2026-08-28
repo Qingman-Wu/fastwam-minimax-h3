@@ -1,5 +1,6 @@
 import csv
 import json
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -17,6 +18,7 @@ from scripts.eval_h3_action_counterfactual import (
     _evaluate_variant_losses,
     _git_provenance,
     _load_selected_samples,
+    _seed_cpu_and_device,
     _shuffled_partner_positions,
     _summarize_rows,
     _validate_formal_checkpoint_payload,
@@ -52,6 +54,19 @@ def test_action_variants_change_only_action_values():
 def test_action_variants_reject_mismatched_shapes():
     with pytest.raises(ValueError, match="shuffled action shape"):
         _build_action_variants(torch.zeros(1, 4, 7), torch.zeros(1, 3, 7))
+
+
+def test_action_variant_shape_error_reports_pairing_context():
+    with pytest.raises(
+        ValueError,
+        match=r"sample_index=4.*shuffled_index=7.*variant=shuffled",
+    ):
+        _build_action_variants(
+            torch.zeros(1, 4, 7),
+            torch.zeros(1, 3, 7),
+            sample_index=4,
+            shuffled_index=7,
+        )
 
 
 def test_formal_evaluation_requires_a_checkpoint(tmp_path: Path):
@@ -181,6 +196,28 @@ def test_variant_evaluation_resets_rng_and_reuses_shared_noise():
     assert losses["real"] - losses["zero"] == pytest.approx(1.0)
     assert losses["shuffled"] - losses["zero"] == pytest.approx(2.0)
     assert torch.equal(torch.random.get_rng_state(), caller_rng_state)
+
+
+def test_device_seeding_never_calls_all_device_seed_apis(monkeypatch):
+    cuda_seed_calls = []
+
+    def reject_broad_seed(*args, **kwargs):
+        raise AssertionError("broad RNG seeding API must not be called")
+
+    monkeypatch.setattr(torch, "manual_seed", reject_broad_seed)
+    monkeypatch.setattr(torch.cuda, "manual_seed_all", reject_broad_seed)
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(
+        torch.cuda,
+        "manual_seed",
+        lambda seed: cuda_seed_calls.append(seed),
+    )
+    caller_rng_state = torch.random.get_rng_state().clone()
+    try:
+        _seed_cpu_and_device(123, torch.device("cuda:3"))
+        assert cuda_seed_calls == [123]
+    finally:
+        torch.random.set_rng_state(caller_rng_state)
 
 
 class _FailingVariantModel:

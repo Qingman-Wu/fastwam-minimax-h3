@@ -106,17 +106,29 @@ def _shuffled_partner_positions(num_samples) -> list[int]:
 def _build_action_variants(
     real_action: torch.Tensor,
     shuffled_action: torch.Tensor,
+    *,
+    sample_index=None,
+    shuffled_index=None,
 ) -> dict[str, torch.Tensor]:
     if real_action.shape != shuffled_action.shape:
         raise ValueError(
             f"shuffled action shape {tuple(shuffled_action.shape)} does not match "
-            f"real action shape {tuple(real_action.shape)}"
+            f"real action shape {tuple(real_action.shape)}; "
+            f"sample_index={sample_index}, shuffled_index={shuffled_index}, "
+            "variant=shuffled"
         )
     return {
         "real": real_action.clone(),
         "zero": torch.zeros_like(real_action),
         "shuffled": shuffled_action.clone(),
     }
+
+
+def _seed_cpu_and_device(seed: int, device: torch.device) -> None:
+    torch.default_generator.manual_seed(int(seed))
+    if device.type == "cuda":
+        with torch.cuda.device(device):
+            torch.cuda.manual_seed(int(seed))
 
 
 @torch.no_grad()
@@ -148,10 +160,7 @@ def _evaluate_variant_losses(
         variant_sample["action"] = variants[variant_name]
         try:
             with torch.random.fork_rng(devices=cuda_devices):
-                torch.manual_seed(int(rng_seed))
-                if device.type == "cuda":
-                    with torch.cuda.device(device):
-                        torch.cuda.manual_seed(int(rng_seed))
+                _seed_cpu_and_device(int(rng_seed), device)
                 _, metrics = model.training_loss(
                     variant_sample,
                     base_progress=base_progress,
@@ -462,8 +471,7 @@ def main(cfg: DictConfig) -> None:
         del payload
     model.eval()
 
-    torch.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
+    _seed_cpu_and_device(seed, device)
     torch.cuda.reset_peak_memory_stats(device)
     partner_positions = _shuffled_partner_positions(num_samples)
     rows: list[dict[str, object]] = []
@@ -473,6 +481,8 @@ def main(cfg: DictConfig) -> None:
         variants = _build_action_variants(
             sample["action"],
             samples[shuffled_index]["action"],
+            sample_index=sample_index,
+            shuffled_index=shuffled_index,
         )
         for progress_position, progress in enumerate(progress_values):
             comparison_seed = (
