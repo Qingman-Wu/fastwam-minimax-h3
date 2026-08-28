@@ -5,6 +5,7 @@ import torch
 
 from scripts.eval_h3_action_counterfactual import (
     _build_action_variants,
+    _evaluate_variant_losses,
     _shuffled_partner_positions,
     _validate_request,
 )
@@ -52,3 +53,39 @@ def test_formal_evaluation_requires_a_checkpoint(tmp_path: Path):
 def test_progress_must_be_inside_closed_unit_interval(progress: float):
     with pytest.raises(ValueError, match="progress"):
         _validate_request(2, [progress], None, True)
+
+
+class _StochasticVideoLossModel:
+    device = torch.device("cpu")
+
+    def training_loss(self, sample, **kwargs):
+        noise = torch.rand(())
+        shared_noise_sum = sum(
+            kwargs[name].float().sum()
+            for name in ("video_noise", "action_noise", "keyframe_noise")
+        )
+        loss_video = sample["action"].float().mean() + noise + shared_noise_sum
+        return loss_video, {"loss_video": float(loss_video)}
+
+
+def test_variant_evaluation_resets_rng_and_reuses_shared_noise():
+    sample = {"action": torch.ones(1, 2, 1)}
+    variants = {
+        "real": torch.ones(1, 2, 1),
+        "zero": torch.zeros(1, 2, 1),
+        "shuffled": torch.full((1, 2, 1), 2.0),
+    }
+
+    losses = _evaluate_variant_losses(
+        _StochasticVideoLossModel(),
+        sample,
+        variants,
+        base_progress=torch.tensor([0.5]),
+        video_noise=torch.tensor([1.0]),
+        action_noise=torch.tensor([2.0]),
+        keyframe_noise=torch.tensor([3.0]),
+        rng_seed=123,
+    )
+
+    assert losses["real"] - losses["zero"] == pytest.approx(1.0)
+    assert losses["shuffled"] - losses["zero"] == pytest.approx(2.0)

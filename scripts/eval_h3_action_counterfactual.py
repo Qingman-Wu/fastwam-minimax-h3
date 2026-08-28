@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 
 import torch
@@ -58,3 +59,47 @@ def _build_action_variants(
         "zero": torch.zeros_like(real_action),
         "shuffled": shuffled_action.clone(),
     }
+
+
+@torch.no_grad()
+def _evaluate_variant_losses(
+    model,
+    sample,
+    variants,
+    *,
+    base_progress,
+    video_noise,
+    action_noise,
+    keyframe_noise,
+    rng_seed,
+) -> dict[str, float]:
+    device = torch.device(model.device)
+    cuda_devices = []
+    if device.type == "cuda":
+        cuda_devices = [
+            device.index
+            if device.index is not None
+            else torch.cuda.current_device()
+        ]
+    losses = {}
+    for variant_name in ("real", "zero", "shuffled"):
+        variant_sample = dict(sample)
+        variant_sample["action"] = variants[variant_name]
+        with torch.random.fork_rng(devices=cuda_devices):
+            torch.manual_seed(int(rng_seed))
+            if device.type == "cuda":
+                torch.cuda.manual_seed_all(int(rng_seed))
+            _, metrics = model.training_loss(
+                variant_sample,
+                base_progress=base_progress,
+                video_noise=video_noise,
+                action_noise=action_noise,
+                keyframe_noise=keyframe_noise,
+            )
+        value = float(metrics["loss_video"])
+        if not math.isfinite(value):
+            raise ValueError(
+                f"non-finite video loss for variant {variant_name}"
+            )
+        losses[variant_name] = value
+    return losses
