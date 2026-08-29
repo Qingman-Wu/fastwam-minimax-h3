@@ -2,9 +2,10 @@
 
 ## Status
 
-Approved on 2026-08-30. This document is the implementation baseline for the
-`codex/fastwam-h3-scheme-b-2026-08-30` branch, created from Scheme A cache commit
-`5a56aac`.
+Review pending after the D07 terminology revision on 2026-08-30. This document
+is the proposed implementation baseline for the
+`codex/fastwam-h3-scheme-b-2026-08-30` branch, created from Scheme A cache
+commit `5a56aac`.
 
 The branch is the architecture boundary. Scheme B directly replaces the
 Scheme-A runtime topology; it does not add an in-code Scheme A/Scheme B switch.
@@ -174,35 +175,69 @@ one.
 
 ## D07: aligned timestep scheduling
 
-Training samples one base flow progress `u` per sample. The two existing
-schedulers map the same `u` through different shifts:
+Training samples one scheduler-base noise progress `base_u` per sample:
 
 ```text
-t_video  = video_scheduler.timestep_from_progress(u), shift=12
-t_action = action_scheduler.timestep_from_progress(u), shift=5
+base_u in [0,1]
+base_u = 0 -> clean
+base_u = 1 -> noise
 ```
 
-Thus Video and Action are aligned by base progress while normally having
-different sigmas. The Action timestep is used both to construct noisy Action
-and to produce the frozen H3 time embedding that drives
+The two existing schedulers map the same `base_u` through different shifts:
+
+```text
+sigma_video  = phi(base_u, video_shift=12)
+sigma_action = phi(base_u, action_shift=5)
+
+t_video  = sigma_video  * N_video
+t_action = sigma_action * N_action
+```
+
+`N_video` and `N_action` are the corresponding scheduler
+`num_train_timesteps` values. Production currently configures both as 1000,
+but the contract does not hard-code that value.
+
+The scheduler-base `base_u` and H3 modulation progress have opposite
+directions. The frozen H3 time embedder receives clean-direction progress:
+
+```text
+h3_progress_video = 1 - t_video / N_video
+h3_progress_action = 1 - t_action / N_action
+
+h3_progress_keyframe = max(
+    h3_progress_video,
+    keyframe_condition_strength,
+)
+
+h3_progress = 1 -> clean
+h3_progress = 0 -> pure noise
+```
+
+The Action timestep `t_action` constructs noisy Action through the Action
+scheduler. The derived clean-direction `h3_progress_action`, not `base_u`, is
+then passed through the frozen H3 time embedder to drive
 `action_adaln_proj`.
 
-H3's inverted progress convention remains:
+`unique_progress` and `inverse_indices` deduplicate and route the
+clean-direction H3 modulation values:
 
 ```text
-progress = 1 - timestep / 1000
-1 = clean
-0 = pure noise
+h3_progress_video
+h3_progress_keyframe
+h3_progress_action
 ```
 
-H3 target, near-clean keyframe, and Action progress values are deduplicated via
-`unique_progress` and `inverse_indices`. Stock H3 rows route through
-`inverse_index * 3 + stock_modality_tag`; Action rows route to the sidecar row
-for their Action progress. State has no timestep bucket because its modulation
-is neutral.
+They do not deduplicate or route `base_u`. Stock H3 rows use
+`inverse_index * 3 + stock_modality_tag`; Action rows use the sidecar row for
+`h3_progress_action`. State has no timestep bucket because its modulation is
+neutral.
 
-Inference uses one common unshifted progress grid and applies the Video and
-Action shifts separately at each aligned denoising step. The existing Video and
+Inference has the same semantic alignment contract: Video and Action schedules
+use the same number of steps from equivalent unshifted base-grid indices, then
+apply their shifts separately. This does not require a new shared scheduler API.
+The existing independent Video and Action `build_inference_schedule()` calls
+may remain as long as both construct the same number of aligned base-grid steps
+and their outputs are consumed at the same step index. The existing Video and
 Action Euler updates remain unchanged.
 
 ## Position and RoPE contract
@@ -226,8 +261,8 @@ RoPE frequencies. `action_token_rope=false` makes Action Q/K unrotated while
 leaving every H3 and State position unchanged. No Action-specific frequency
 basis is introduced.
 
-Trajectory time used by RoPE is independent from diffusion progress used by
-the Action scheduler and AdaLN.
+Trajectory time used by RoPE is independent from scheduler-base `base_u`,
+shifted sigma/timestep, and clean-direction H3 modulation progress.
 
 ## Output and loss contract
 
@@ -497,7 +532,7 @@ Tests use small hidden/layer counts but real production code. They cover:
 - production 32-to-32 Action packing and `[B,32,7]` output;
 - exact State/H3/Action modulation routing and unchanged stock AdaLN shape;
 - Action AdaLN zero initialization and trainability;
-- aligned shift-12/shift-5 timesteps from one base progress;
+- aligned shift-12/shift-5 timesteps from one scheduler-base `base_u`;
 - Action RoPE on/off and continuous H3 clock;
 - noisy-Action equality with `scheduler.add_noise(...)` and inequality with
   clean future Action;
