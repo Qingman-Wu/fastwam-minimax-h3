@@ -7,6 +7,11 @@
   "implementation_head": "a00fb82a99e423dc25e093a52fd51426b3cf58b7",
   "production_training_started": false,
   "tests": {
+    "first_party_suite": {
+      "passed": 186,
+      "failed": 0,
+      "scope": "tests/"
+    },
     "selected_server_suite": {
       "passed": 172,
       "failed": 0,

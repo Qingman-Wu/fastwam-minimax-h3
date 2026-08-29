@@ -95,9 +95,10 @@ all non-trainable; every LoRA and Scheme-B parameter was trainable.
 
 ## Test and mathematical-contract evidence
 
-The final selected server suite ran all H3 model tests, the VAE precompute
-tests, and robot-video sampling tests: **172 passed, 0 failed**. The dedicated
-strict cache/dataset suite passed **35/35**. The focused review-fix suite passed
+The full first-party `tests/` suite passed **186/186**. The final selected
+Scheme-B server suite ran all H3 model tests, the VAE precompute tests, and
+robot-video sampling tests: **172 passed, 0 failed**. The dedicated strict
+cache/dataset suite passed **35/35**. The focused review-fix suite passed
 **78/78**.
 
 Deterministic perturbation tests establish the information-flow contract by
