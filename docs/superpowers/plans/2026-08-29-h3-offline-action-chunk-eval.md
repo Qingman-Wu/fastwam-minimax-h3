@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-08-28-h3-offline-action-chunk-eval-design.md`
 
+**Progress (2026-08-29):** Tasks 1-4 are implemented. Task 5 CPU regression and server GPU smoke/parity remain; formal evaluation remains blocked on a trained Scheme-A checkpoint, full schema-5 audit, and the committed 400-sample manifest.
+
 ## Global Constraints
 
 - Runtime behavior is interpreted from training source commit `2a2a90bcbf7b9f7c9262be9b44948618f2c68005`.

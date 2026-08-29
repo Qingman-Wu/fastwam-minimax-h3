@@ -1,6 +1,6 @@
 # FastWAM-H3 离线 Action Chunk 预测评测设计
 
-> 状态：待用户 Review；本文件只定义评测协议，不包含实现代码。
+> 状态：代码已实现；服务器 GPU initialization smoke 和多卡一致性尚待验证。
 >
 > 日期：2026-08-28
 >
@@ -675,3 +675,109 @@ P1 通过后再设计 H3 LIBERO closed-loop evaluator。阶段 B 可以复用本
 - success、timeout、failure video 和任务级统计
 
 只有阶段 B 才能给出正式 LIBERO task success rate。
+
+## 18. 已实现入口与服务器运行方法
+
+实现文件：
+
+- `scripts/build_h3_action_eval_manifest.py`：生成 8 条 smoke 或 400 条 formal 固定样本清单。
+- `scripts/eval_h3_action_prediction.py`：Hydra/torchrun evaluator；一张 GPU 一个进程。
+- `scripts/eval_h3_action_prediction_libero.sh`：服务器 launcher 和输入路径门禁。
+- `src/fastwam/evaluation/h3_action_prediction.py`：CPU 可测的指标、反归一化、manifest、正式门禁、shard 合并与报告逻辑。
+- `tests/test_h3_action_prediction_eval.py`：对应的回归测试。
+
+### 18.1 先生成 8 条 smoke manifest
+
+下面命令只读取 LIBERO 的索引 `0..7` 和已经生成的 8 条 schema-5 cache，不需要全量 200G cache：
+
+```bash
+export H3_ROOT="$HOME/HDD_POOL/wuqingman"
+export REPO_DIR="$H3_ROOT/FastWAM-H3-action-eval"
+export PYTHON_BIN="$H3_ROOT/.venv-fastwam/bin/python"
+export CONDITION_CACHE="$H3_ROOT/h3_action_eval_cache/condition_schema5"
+export DATASET_STATS="$REPO_DIR/runs/dataset_stats.json"
+export SAMPLE_MANIFEST="$H3_ROOT/h3_action_eval_artifacts/manifests/smoke_schema5_8.json"
+export LIBERO_ROOT="$H3_ROOT/FastWAM/data/libero_mujoco3.3.2"
+
+export PYTHONPATH="$H3_ROOT/.deps-h3-test:$H3_ROOT/.deps-transformers-4.57.6:$H3_ROOT/.venv-fastwam/lib/python3.11/site-packages:$REPO_DIR/src:$REPO_DIR"
+export XDG_CACHE_HOME="$H3_ROOT/.cache"
+export HF_HOME="$XDG_CACHE_HOME/huggingface"
+export HF_DATASETS_CACHE="$HF_HOME/datasets"
+
+cd "$REPO_DIR"
+"$PYTHON_BIN" scripts/build_h3_action_eval_manifest.py \
+  task=libero_h3_uncond_2cam224_1e-4 \
+  "data.train.dataset_dirs=[$LIBERO_ROOT/libero_spatial_no_noops_lerobot,$LIBERO_ROOT/libero_object_no_noops_lerobot,$LIBERO_ROOT/libero_goal_no_noops_lerobot,$LIBERO_ROOT/libero_10_no_noops_lerobot]" \
+  "+data.train.pretrained_norm_stats=$DATASET_STATS" \
+  "data.train.h3_condition_cache_dir=$CONDITION_CACHE" \
+  +data.train.h3_vae_cache_dir=null \
+  data.train.skip_padding_as_possible=false \
+  +action_eval_manifest.mode=smoke \
+  "+action_eval_manifest.output_path=$SAMPLE_MANIFEST"
+```
+
+生成器会把 dataset stats SHA256、condition manifest fingerprint、每条 cache key 和 flow seed 写进清单。任一 cache miss 或 padding 都直接失败，不换随机样本。
+
+### 18.2 跑一张卡 initialization smoke
+
+```bash
+export H3_ROOT="$HOME/HDD_POOL/wuqingman"
+export SAMPLE_MANIFEST="$H3_ROOT/h3_action_eval_artifacts/manifests/smoke_schema5_8.json"
+export CONDITION_CACHE="$H3_ROOT/h3_action_eval_cache/condition_schema5"
+export DATASET_STATS="$H3_ROOT/FastWAM-H3-action-eval/runs/dataset_stats.json"
+export MODE=initialization-smoke
+export GPU_IDS=0
+
+bash "$H3_ROOT/FastWAM-H3-action-eval/scripts/eval_h3_action_prediction_libero.sh"
+```
+
+这一步使用 Action 初始化权重，不加载训练 checkpoint。输出必须带：
+
+```text
+formal=false
+formal_blockers=[initialization_only, partial_condition_cache, smoke_sample_manifest]
+```
+
+它只能证明模型构造、schema-5 cache、在线 VAE keyframe encode、联合去噪、反归一化、指标和报告链路可运行，不能用于 checkpoint 排名。
+
+### 18.3 跑两张卡并检查并行一致性
+
+```bash
+export GPU_IDS=0,1
+export OUTPUT_DIR="$H3_ROOT/h3_action_eval_artifacts/action_prediction/initialization/two_gpu_$(date +%Y%m%d-%H%M%S)"
+bash "$H3_ROOT/FastWAM-H3-action-eval/scripts/eval_h3_action_prediction_libero.sh"
+```
+
+必须与一张卡使用同一个 `SAMPLE_MANIFEST`。逐样本 prediction、target、mask 和 flow seed 应完全一致；wall time 和显存字段不参与一致性判断。
+
+### 18.4 checkpoint smoke 与 formal 的额外输入
+
+训练 checkpoint 到位后：
+
+```bash
+export MODE=checkpoint-smoke
+export CHECKPOINT=/绝对路径/step_100000.pt
+export GPU_IDS=0
+bash "$H3_ROOT/FastWAM-H3-action-eval/scripts/eval_h3_action_prediction_libero.sh"
+```
+
+`formal` 还必须同时提供 400 条 manifest、完整 schema-5 cache、全量 audit 和训练时 stats 的明确 SHA256：
+
+```bash
+export MODE=formal
+export CHECKPOINT=/绝对路径/合法的schema3-checkpoint.pt
+export SAMPLE_MANIFEST=/绝对路径/formal_400.json
+export CONDITION_CACHE=/绝对路径/全量schema5-cache
+export CONDITION_AUDIT=/绝对路径/全量audit.json
+export TRAINING_DATASET_STATS_SHA256=sha256:<训练stats的64位小写hex>
+export GPU_IDS=0,1,2,3,4,5,6,7
+bash "$H3_ROOT/FastWAM-H3-action-eval/scripts/eval_h3_action_prediction_libero.sh"
+```
+
+当前服务器尚缺合法的已训练 Scheme-A checkpoint、全量 cache audit 和 formal manifest，因此现在不能产生可信的 `formal=true` 报告。
+
+### 18.5 输出解释
+
+`report.json` 给出 pooled、macro-task、per-suite、per-task、per-horizon 和 per-dimension 指标；主比较字段是 `summary.macro_task.action_mae_normalized`。`rows.csv` 是逐样本诊断，`predictions_rankXX.pt` 保存可重算指标的张量。
+
+这些数值是离线 action chunk 误差，不是 LIBERO 仿真成功率。
