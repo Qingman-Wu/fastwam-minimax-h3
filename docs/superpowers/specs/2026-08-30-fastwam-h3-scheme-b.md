@@ -2,8 +2,8 @@
 
 ## Status
 
-Review pending after the D07 terminology revision on 2026-08-30. This document
-is the proposed implementation baseline for the
+Approved on 2026-08-30 after the D07 terminology revision. This document is the
+implementation baseline for the
 `codex/fastwam-h3-scheme-b-2026-08-30` branch, created from Scheme A cache
 commit `5a56aac`.
 
