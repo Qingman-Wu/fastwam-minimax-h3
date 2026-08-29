@@ -669,6 +669,18 @@ class FastWAMH3(nn.Module):
         return loss, metrics, {
             "loss_video": loss_video,
             "loss_action": loss_action,
+            "action_gate_abs_mean": predictions["debug"][
+                "action_gate_abs_mean"
+            ].detach(),
+            "action_gate_abs_max": predictions["debug"][
+                "action_gate_abs_max"
+            ].detach(),
+            "action_gate_abs_mean_by_layer": predictions["debug"][
+                "action_gate_abs_mean_by_layer"
+            ].detach(),
+            "action_gate_abs_max_by_layer": predictions["debug"][
+                "action_gate_abs_max_by_layer"
+            ].detach(),
             "base_progress": base_progress.detach(),
             "video_noise": video_noise.detach(),
             "action_noise": action_noise.detach(),

@@ -7,8 +7,15 @@ from scripts.diagnose_h3_joint_gradient import (
     _gradient_stats,
     _representation_drift,
 )
+from scripts.audit_h3_scheme_b import (
+    _parameter_audit,
+    _set_scheme_b_trainability,
+)
 from scripts.smoke_h3_b2_memory import _PaddedH3ConditionDataset
-from fastwam.models.minimax_h3.video_dit import H3LoRALinear
+from fastwam.models.minimax_h3.video_dit import (
+    H3LoRALinear,
+    MiniMaxH3VideoBackbone,
+)
 
 
 def test_gradient_stats_report_norm_ratio_and_cosine():
@@ -113,3 +120,45 @@ def test_action_rollout_metrics_ignore_padded_times_and_dimensions():
     assert metrics["valid_element_count"] == 1
     assert metrics["l1"] == pytest.approx(1.0)
     assert metrics["mse"] == pytest.approx(1.0)
+
+
+def test_scheme_b_parameter_audit_is_exclusive_and_tracks_trainability():
+    backbone = MiniMaxH3VideoBackbone(
+        hidden_size=8,
+        ffn_hidden_size=16,
+        num_layers=1,
+        token_refiner_num_layers=0,
+        num_attention_heads=2,
+        attention_head_dim=8,
+        latents_dim=2,
+        patch_size=(1, 2, 2),
+        text_dim=5,
+        timestep_input_dim=4,
+        time_embed_hidden_size=8,
+        time_embed_dim=8,
+        rope_inv_freq_len=1,
+        state_dim=4,
+        action_dim=3,
+        action_horizon=4,
+    )
+    backbone.inject_attention_lora(rank=2, alpha=2.0)
+    _set_scheme_b_trainability(backbone)
+
+    audit = _parameter_audit(backbone)
+
+    assert audit["total"]["parameters"] == (
+        audit["frozen_official_h3"]["parameters"]
+        + audit["attention_lora"]["parameters"]
+        + audit["scheme_b_new"]["parameters"]
+    )
+    assert audit["frozen_official_h3"]["trainable_parameters"] == 0
+    assert (
+        audit["attention_lora"]["trainable_parameters"]
+        == audit["attention_lora"]["parameters"]
+    )
+    assert (
+        audit["scheme_b_new"]["trainable_parameters"]
+        == audit["scheme_b_new"]["parameters"]
+    )
+    assert audit["meta_parameter_names"] == []
+    assert audit["meta_buffer_names"] == []

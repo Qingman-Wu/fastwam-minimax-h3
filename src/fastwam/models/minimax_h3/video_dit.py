@@ -1174,6 +1174,16 @@ class MiniMaxH3VideoBackbone(nn.Module):
         )[:, max_text_length + keyframe_rows :]
         video_prediction = -self.unpatchify(video_logits, video_meta)
         action_prediction = self.predict_action(action_hidden)
+        action_gate_abs_mean_by_layer = (
+            torch.stack(action_gate_means)
+            if action_gate_means
+            else hidden.new_zeros((0,))
+        )
+        action_gate_abs_max_by_layer = (
+            torch.stack(action_gate_maxima)
+            if action_gate_maxima
+            else hidden.new_zeros((0,))
+        )
         output: dict[str, Any] = {
             "video_prediction": video_prediction,
             "action_prediction": action_prediction,
@@ -1202,14 +1212,14 @@ class MiniMaxH3VideoBackbone(nn.Module):
                 "state_rope_freqs": rope_freqs[:, h3_length:action_start],
                 "action_rope_freqs": rope_freqs[:, action_start:],
                 "unique_h3_progress": unique_progress,
-                "action_gate_abs_mean_by_layer": torch.stack(action_gate_means)
-                if action_gate_means
-                else hidden.new_zeros((0,)),
-                "action_gate_abs_max_by_layer": torch.stack(
-                    action_gate_maxima
-                )
-                if action_gate_maxima
-                else hidden.new_zeros((0,)),
+                "action_gate_abs_mean": action_gate_abs_mean_by_layer.mean()
+                if action_gate_abs_mean_by_layer.numel()
+                else hidden.new_zeros(()),
+                "action_gate_abs_max": action_gate_abs_max_by_layer.max()
+                if action_gate_abs_max_by_layer.numel()
+                else hidden.new_zeros(()),
+                "action_gate_abs_mean_by_layer": action_gate_abs_mean_by_layer,
+                "action_gate_abs_max_by_layer": action_gate_abs_max_by_layer,
                 "h3_hidden_by_block": debug_h3_hidden,
             }
         return output

@@ -60,6 +60,10 @@ class TinyJointVideoExpert(nn.Module):
         }
         if kwargs.get("return_debug"):
             output["debug"] = {
+                "action_gate_abs_mean": torch.zeros(()),
+                "action_gate_abs_max": torch.zeros(()),
+                "action_gate_abs_mean_by_layer": torch.zeros(1),
+                "action_gate_abs_max_by_layer": torch.zeros(1),
                 "h3_hidden_by_block": {
                     int(index): torch.full((1, 2, 2), float(index))
                     for index in kwargs.get("debug_block_indices", ())
@@ -273,6 +277,8 @@ def test_training_diagnostics_return_tensor_losses_and_h3_snapshots():
     assert loss.ndim == 0
     assert diagnostics["loss_video"].ndim == 0
     assert diagnostics["loss_action"].ndim == 0
+    assert diagnostics["action_gate_abs_mean"] == 0
+    assert diagnostics["action_gate_abs_max"] == 0
     assert diagnostics["h3_hidden_by_block"][0].shape == (1, 2, 2)
     assert metrics["loss_video"] == float(diagnostics["loss_video"])
 
