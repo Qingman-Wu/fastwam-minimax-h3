@@ -1,7 +1,6 @@
 import torch
 import torch.nn as nn
 
-from fastwam.models.minimax_h3.action_dit import H3ActionDiT
 from fastwam.models.minimax_h3.fastwam import FastWAMH3
 from fastwam.models.minimax_h3.video_dit import MiniMaxH3VideoBackbone
 
@@ -36,27 +35,22 @@ class TinyVAE(nn.Module):
         ).float()
 
 
-class TinyActionExpert(nn.Module):
-    action_dim = 3
-    state_dim = 4
-    num_layers = 1
-    num_heads = 1
-    attn_head_dim = 2
-
-    def __init__(self):
-        super().__init__()
-        self.weight = nn.Parameter(torch.zeros(()))
-
-
 class TinyJointVideoExpert(nn.Module):
     num_layers = 1
     num_heads = 1
     attn_head_dim = 2
+    action_dim = 3
+    state_dim = 4
 
-    def __init__(self):
+    def __init__(self, action_horizon=4):
         super().__init__()
+        self.action_horizon = int(action_horizon)
         self.weight = nn.Parameter(torch.zeros(()), requires_grad=False)
+        self.scheme_b_anchor = nn.Linear(1, 1)
         self.last_inputs = None
+
+    def scheme_b_trainable_modules(self):
+        return [self.scheme_b_anchor]
 
     def forward_joint(self, **kwargs):
         self.last_inputs = kwargs
@@ -79,10 +73,10 @@ def make_model(
     *,
     vae=True,
     torch_dtype=torch.float32,
+    action_horizon=4,
 ):
     return FastWAMH3(
-        video_expert=TinyJointVideoExpert(),
-        action_expert=TinyActionExpert(),
+        video_expert=TinyJointVideoExpert(action_horizon=action_horizon),
         vae=TinyVAE(first_latent_value) if vae else None,
         text_conditioner=None,
         device="cpu",
@@ -136,13 +130,11 @@ def test_cache_only_h3_train_mode_allows_absent_frozen_encoders():
     model.text_conditioner = None
     model.freeze_video_expert = False
     model.video_expert = nn.Linear(2, 2)
-    model.action_expert = nn.Linear(2, 2)
 
     returned = model.train()
 
     assert returned is model
     assert model.video_expert.training
-    assert model.action_expert.training
 
 
 def test_cache_only_h3_eval_and_train_modes_allow_absent_vae():
@@ -150,11 +142,11 @@ def test_cache_only_h3_eval_and_train_modes_allow_absent_vae():
 
     model.eval()
     assert not model.video_expert.training
-    assert not model.action_expert.training
+    assert not model.video_expert.scheme_b_anchor.training
 
     model.train()
     assert not model.video_expert.training
-    assert model.action_expert.training
+    assert model.video_expert.scheme_b_anchor.training
 
 
 def test_bf16_training_keeps_video_fp32_and_action_bf16():
@@ -202,7 +194,7 @@ def test_training_encodes_full_video_once_and_keyframe_separately():
 
 
 def test_22_rgb_frames_noise_and_supervise_all_seven_target_latents():
-    model = make_model()
+    model = make_model(action_horizon=32)
     sample = make_sample()
     sample["video"] = torch.zeros(1, 3, 22, 32, 32)
     sample["action"] = torch.ones(1, 32, 3)
@@ -225,7 +217,7 @@ def test_22_rgb_frames_noise_and_supervise_all_seven_target_latents():
 
 def test_each_of_seven_cached_video_latents_contributes_to_loss():
     for latent_index in range(7):
-        model = make_model(vae=False)
+        model = make_model(vae=False, action_horizon=32)
         sample = make_sample()
         sample["video"] = torch.zeros(1, 3, 22, 32, 32)
         sample["action"] = torch.ones(1, 32, 3)
@@ -308,7 +300,7 @@ def test_action_loss_excludes_padded_times_and_dimensions():
     assert metrics["loss_action"] == changed_metrics["loss_action"]
 
 
-def test_action_padding_is_removed_from_action_expert_inputs():
+def test_action_padding_is_removed_before_action_projection():
     model = make_model()
 
     deterministic_training_loss(model, make_sample())
@@ -316,6 +308,34 @@ def test_action_padding_is_removed_from_action_expert_inputs():
     noisy_action = model.video_expert.last_inputs["noisy_action_tokens"]
     assert torch.equal(noisy_action[:, :, 1], torch.zeros(1, 4))
     assert torch.equal(noisy_action[:, 2:], torch.zeros(1, 2, 3))
+
+
+def test_action_projection_receives_scheduler_noisy_target_not_clean_action():
+    model = make_model()
+    sample = make_sample()
+    sample["action"] = torch.arange(12, dtype=torch.float32).view(1, 4, 3)
+    sample["action_is_pad"] = torch.zeros(1, 4, dtype=torch.bool)
+    sample["action_dim_is_pad"] = torch.zeros(1, 3, dtype=torch.bool)
+    action_noise = torch.full((1, 4, 3), -2.0)
+    base_progress = torch.tensor([0.5])
+
+    model.training_loss(
+        sample,
+        base_progress=base_progress,
+        video_noise=torch.zeros(1, 2, 2, 2, 2),
+        action_noise=action_noise,
+        keyframe_noise=torch.zeros(1, 2, 1, 2, 2),
+    )
+
+    action_timestep = model.train_action_scheduler.timestep_from_progress(
+        base_progress, dtype=torch.float32
+    )
+    expected = model.train_action_scheduler.add_noise(
+        sample["action"], action_noise, action_timestep
+    )
+    actual = model.video_expert.last_inputs["noisy_action_tokens"]
+    assert torch.equal(actual, expected)
+    assert not torch.equal(actual, sample["action"])
 
 
 def test_state_is_current_aligned_condition_and_invalid_dimensions_are_zero():
@@ -364,7 +384,7 @@ def test_keyframe_is_near_clean_and_has_no_loss_row():
     assert "keyframe_loss_mask" not in model.video_expert.last_inputs
 
 
-def test_real_tiny_experts_checkpoint_action_when_frozen_video_is_eval(monkeypatch):
+def test_real_tiny_single_stream_checkpoints_when_frozen_video_is_eval(monkeypatch):
     torch.manual_seed(17)
     video_expert = MiniMaxH3VideoBackbone(
         hidden_size=8,
@@ -380,21 +400,13 @@ def test_real_tiny_experts_checkpoint_action_when_frozen_video_is_eval(monkeypat
         time_embed_hidden_size=8,
         time_embed_dim=8,
         rope_inv_freq_len=1,
-    ).eval()
-    action_expert = H3ActionDiT(
-        action_dim=3,
         state_dim=4,
-        hidden_size=8,
-        ffn_hidden_size=16,
-        num_layers=1,
-        num_attention_heads=2,
-        attention_head_dim=8,
-        timestep_input_dim=4,
-        time_embed_hidden_size=8,
-        time_embed_dim=8,
-        rope_inv_freq_len=1,
+        action_dim=3,
+        action_horizon=3,
         use_gradient_checkpointing=True,
-    ).train()
+    ).eval()
+    for module in video_expert.scheme_b_trainable_modules():
+        module.train()
     original_checkpoint = torch.utils.checkpoint.checkpoint
     checkpoint_calls = 0
 
@@ -406,7 +418,6 @@ def test_real_tiny_experts_checkpoint_action_when_frozen_video_is_eval(monkeypat
     monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", recording_checkpoint)
 
     output = video_expert.forward_joint(
-        action_expert=action_expert,
         qwen_embeddings=torch.randn(2, 3, 5),
         qwen_tags=torch.tensor([[1, 0, 1], [1, 0, 0]]),
         qwen_valid=torch.tensor([[True, True, True], [True, True, False]]),
@@ -449,7 +460,8 @@ def test_real_tiny_experts_checkpoint_action_when_frozen_video_is_eval(monkeypat
     ]
     action_grads = [
         parameter.grad
-        for parameter in action_expert.parameters()
+        for module in video_expert.scheme_b_trainable_modules()
+        for parameter in module.parameters()
         if parameter.grad is not None
     ]
     assert video_grads and action_grads

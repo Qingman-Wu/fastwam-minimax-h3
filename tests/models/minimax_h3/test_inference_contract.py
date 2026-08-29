@@ -36,27 +36,22 @@ class InferenceVAE(nn.Module):
         )
 
 
-class InferenceActionExpert(nn.Module):
-    action_dim = 3
-    state_dim = 4
-    num_layers = 1
-    num_heads = 1
-    attn_head_dim = 2
-
-    def __init__(self):
-        super().__init__()
-        self.weight = nn.Parameter(torch.zeros(()))
-
-
 class RecordingJointVideoExpert(nn.Module):
     num_layers = 1
     num_heads = 1
     attn_head_dim = 2
+    action_dim = 3
+    state_dim = 4
+    action_horizon = 4
 
     def __init__(self):
         super().__init__()
         self.weight = nn.Parameter(torch.zeros(()), requires_grad=False)
+        self.scheme_b_anchor = nn.Linear(1, 1)
         self.calls = []
+
+    def scheme_b_trainable_modules(self):
+        return [self.scheme_b_anchor]
 
     def forward_joint(self, **kwargs):
         self.calls.append(
@@ -94,7 +89,6 @@ class CountingTextConditioner(nn.Module):
 def make_model(*, text_conditioner=None, torch_dtype=torch.float32):
     return FastWAMH3(
         video_expert=RecordingJointVideoExpert(),
-        action_expert=InferenceActionExpert(),
         vae=InferenceVAE(),
         text_conditioner=text_conditioner,
         device="cpu",

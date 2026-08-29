@@ -1,4 +1,4 @@
-"""FastWAM-H3 Scheme A training and joint inference orchestration."""
+"""FastWAM-H3 Scheme B training and joint inference orchestration."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ from fastwam.models.wan22.schedulers.scheduler_continuous import (
     WanContinuousFlowMatchScheduler,
 )
 
-from .action_dit import H3ActionDiT
 from .text_encoder import H3TextConditionBatch, MiniMaxH3TextConditioner
 from .video_dit import MiniMaxH3VideoBackbone, load_h3_video_backbone
 from .video_vae import MiniMaxH3VAEAdapter, augment_keyframe_latents
@@ -39,7 +38,7 @@ def _h3_checkpoint_fingerprint(model_path: str | Path) -> str:
 
 
 class FastWAMH3(nn.Module):
-    """H3 full-video target plus a state-prefixed independent Action Expert."""
+    """Single H3 stream for full-video, current-state, and Action targets."""
 
     inference_accepts_ground_truth_action = False
 
@@ -47,7 +46,6 @@ class FastWAMH3(nn.Module):
         self,
         *,
         video_expert: MiniMaxH3VideoBackbone,
-        action_expert: H3ActionDiT,
         vae: MiniMaxH3VAEAdapter | None,
         text_conditioner: MiniMaxH3TextConditioner | None,
         device: str | torch.device,
@@ -67,16 +65,15 @@ class FastWAMH3(nn.Module):
         h3_lora_rank: int = 0,
         h3_lora_alpha: float = 32.0,
         h3_lora_dropout: float = 0.0,
-        stop_action_gradient_to_h3: bool = False,
         base_h3_fingerprint: str = "unavailable",
     ) -> None:
         super().__init__()
-        if action_expert.num_layers != video_expert.num_layers:
-            raise ValueError("H3 action and video experts must have the same layer count")
-        if action_expert.num_heads != video_expert.num_heads:
-            raise ValueError("H3 action and video experts must have the same head count")
-        if action_expert.attn_head_dim != video_expert.attn_head_dim:
-            raise ValueError("H3 action and video experts must have the same head dimension")
+        if int(video_expert.state_dim) <= 0:
+            raise ValueError("H3 Scheme B state_dim must be positive")
+        if int(video_expert.action_dim) <= 0:
+            raise ValueError("H3 Scheme B action_dim must be positive")
+        if int(video_expert.action_horizon) <= 0:
+            raise ValueError("H3 Scheme B action_horizon must be positive")
         if not 0.0 <= float(keyframe_condition_strength) <= 1.0:
             raise ValueError("keyframe_condition_strength must be in [0, 1]")
         if float(video_fps) <= 0:
@@ -85,10 +82,9 @@ class FastWAMH3(nn.Module):
             raise ValueError("action_fps must be positive when configured")
 
         self.video_expert = video_expert
-        self.action_expert = action_expert
         self.vae = vae
         self.text_conditioner = text_conditioner
-        self.dit = action_expert
+        self.dit = video_expert
         self.device = torch.device(device)
         self.torch_dtype = torch_dtype
         self.keyframe_condition_strength = float(keyframe_condition_strength)
@@ -100,7 +96,6 @@ class FastWAMH3(nn.Module):
         self.h3_lora_rank = int(h3_lora_rank)
         self.h3_lora_alpha = float(h3_lora_alpha)
         self.h3_lora_dropout = float(h3_lora_dropout)
-        self.stop_action_gradient_to_h3 = bool(stop_action_gradient_to_h3)
         self.base_h3_fingerprint = str(base_h3_fingerprint)
 
         self.train_video_scheduler = WanContinuousFlowMatchScheduler(
@@ -128,8 +123,9 @@ class FastWAMH3(nn.Module):
         if self.freeze_video_expert:
             for branch in self._h3_lora_branches():
                 branch.requires_grad_(True)
+            for module in self.video_expert.scheme_b_trainable_modules():
+                module.requires_grad_(True)
         self.video_expert.eval() if self.freeze_video_expert else self.video_expert.train()
-        self.action_expert.to(device=self.device, dtype=self.torch_dtype)
 
     @classmethod
     def from_pretrained(
@@ -251,11 +247,10 @@ class FastWAMH3(nn.Module):
         return effective
 
     def trainable_modules(self) -> list[nn.Module]:
-        modules: list[nn.Module] = [self.action_expert]
         if not self.freeze_video_expert:
-            modules.append(self.video_expert)
-        else:
-            modules.extend(self._h3_lora_branches())
+            return [self.video_expert]
+        modules = list(self.video_expert.scheme_b_trainable_modules())
+        modules.extend(self._h3_lora_branches())
         return modules
 
     def train(self, mode: bool = True):
@@ -266,6 +261,8 @@ class FastWAMH3(nn.Module):
             self.text_conditioner.eval()
         if self.freeze_video_expert:
             self.video_expert.eval()
+            for module in self.video_expert.scheme_b_trainable_modules():
+                module.train(mode)
             for branch in self._h3_lora_branches():
                 branch.train(mode)
         return self
@@ -403,9 +400,9 @@ class FastWAMH3(nn.Module):
             proprio = proprio.unsqueeze(1)
         if proprio.ndim != 3 or proprio.shape[0] != batch_size:
             raise ValueError("proprio must be [B,T,Ds]")
-        if proprio.shape[-1] != self.action_expert.state_dim:
+        if proprio.shape[-1] != self.video_expert.state_dim:
             raise ValueError(
-                f"proprio state width must be {self.action_expert.state_dim}, got "
+                f"proprio state width must be {self.video_expert.state_dim}, got "
                 f"{proprio.shape[-1]}"
             )
         state_is_pad = sample.get("proprio_is_pad")
@@ -458,10 +455,15 @@ class FastWAMH3(nn.Module):
             raise ValueError(f"H3 video frame count must be 5+17k, got {video.shape[2]}")
         if video.shape[-2] % 32 or video.shape[-1] % 32:
             raise ValueError("H3 video height and width must be divisible by 32")
-        if action.ndim != 3 or action.shape[-1] != self.action_expert.action_dim:
+        if action.ndim != 3 or action.shape[-1] != self.video_expert.action_dim:
             raise ValueError(
-                f"action must be [B,N,{self.action_expert.action_dim}], got "
+                f"action must be [B,N,{self.video_expert.action_dim}], got "
                 f"{tuple(action.shape)}"
+            )
+        if action.shape[1] != self.video_expert.action_horizon:
+            raise ValueError(
+                f"action horizon must be {self.video_expert.action_horizon}, got "
+                f"{action.shape[1]}"
             )
         batch_size = video.shape[0]
         if action.shape[0] != batch_size:
@@ -596,7 +598,6 @@ class FastWAMH3(nn.Module):
         noisy_action = noisy_action.masked_fill(~action_input_valid, 0.0)
 
         predictions = self.video_expert.forward_joint(
-            action_expert=self.action_expert,
             qwen_embeddings=qwen_embeddings,
             qwen_tags=qwen_tags,
             qwen_valid=qwen_valid,
@@ -618,7 +619,6 @@ class FastWAMH3(nn.Module):
             action_timestep_scale=float(
                 self.train_action_scheduler.num_train_timesteps
             ),
-            detach_h3_for_action=self.stop_action_gradient_to_h3,
             return_debug=bool(return_diagnostics),
             debug_block_indices=debug_block_indices,
         )
@@ -742,7 +742,7 @@ class FastWAMH3(nn.Module):
             or float(action_cfg_scale) != 1.0
         ):
             raise NotImplementedError(
-                "FastWAM-H3 Scheme A uses the CFG-distilled H3 single-branch "
+                "FastWAM-H3 Scheme B uses the CFG-distilled H3 single-branch "
                 "sampler: negative_prompt must be empty and both CFG scales "
                 "must be 1.0. Action CFG is not defined because action is a "
                 "joint prediction target, not a video input condition."
@@ -777,8 +777,11 @@ class FastWAMH3(nn.Module):
             raise ValueError(f"H3 num_frames must be 5+17k, got {num_frames}")
         if height % 32 or width % 32:
             raise ValueError("H3 input height and width must be divisible by 32")
-        if action_horizon <= 0:
-            raise ValueError("action_horizon must be positive")
+        if action_horizon != self.video_expert.action_horizon:
+            raise ValueError(
+                "action_horizon must match the Scheme-B backbone: "
+                f"{action_horizon} != {self.video_expert.action_horizon}"
+            )
         if num_inference_steps < 2:
             raise ValueError(
                 "H3 num_inference_steps counts sigma points and must be at least 2"
@@ -847,7 +850,11 @@ class FastWAMH3(nn.Module):
             latent_h,
             latent_w,
         )
-        action_shape = (batch_size, action_horizon, self.action_expert.action_dim)
+        action_shape = (
+            batch_size,
+            action_horizon,
+            self.video_expert.action_dim,
+        )
         generator = (
             None
             if seed is None
@@ -926,7 +933,6 @@ class FastWAMH3(nn.Module):
             action_deltas,
         ):
             predictions = self.video_expert.forward_joint(
-                action_expert=self.action_expert,
                 qwen_embeddings=qwen_embeddings,
                 qwen_tags=qwen_tags,
                 qwen_valid=qwen_valid,
@@ -948,7 +954,6 @@ class FastWAMH3(nn.Module):
                 action_timestep_scale=float(
                     self.infer_action_scheduler.num_train_timesteps
                 ),
-                detach_h3_for_action=self.stop_action_gradient_to_h3,
             )
             latents_video = self.infer_video_scheduler.step_h3_video(
                 predictions["video_prediction"],
