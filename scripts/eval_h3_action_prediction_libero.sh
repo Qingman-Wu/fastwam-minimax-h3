@@ -51,6 +51,11 @@ require_file "sample manifest" "$SAMPLE_MANIFEST"
 require_dir "schema-5 condition cache" "$CONDITION_CACHE"
 require_file "Python" "$PYTHON_BIN"
 
+python_realpath="$(readlink -f "$PYTHON_BIN")"
+default_python_home="$(dirname "$(dirname "$python_realpath")")"
+PYTHON_HOME_PREFIX="${PYTHON_HOME_PREFIX:-$default_python_home}"
+require_dir "Python stdlib" "$PYTHON_HOME_PREFIX/lib/python3.11/encodings"
+
 case "$MODE" in
   initialization-smoke)
     if [[ -n "$CHECKPOINT" ]]; then
@@ -109,6 +114,7 @@ export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$H3_ROOT/.cache}"
 export HF_HOME="${HF_HOME:-$XDG_CACHE_HOME/huggingface}"
 export HF_DATASETS_CACHE="${HF_DATASETS_CACHE:-$HF_HOME/datasets}"
 export CUDA_VISIBLE_DEVICES="$GPU_IDS"
+export PYTHONHOME="$PYTHON_HOME_PREFIX"
 
 python_paths=(
   "$REPO_DIR/src"

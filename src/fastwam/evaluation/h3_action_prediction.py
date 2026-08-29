@@ -33,6 +33,18 @@ KNOWN_LIBERO_SUITES = (
 TRAINING_SOURCE_COMMIT = "2a2a90bcbf7b9f7c9262be9b44948618f2c68005"
 
 
+def seed_cpu_and_device(seed: int, device: torch.device) -> None:
+    """Seed CPU and only the process-owned CUDA device."""
+
+    if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
+        raise ValueError("RNG seed must be a non-negative integer")
+    device = torch.device(device)
+    torch.default_generator.manual_seed(seed)
+    if device.type == "cuda":
+        with torch.cuda.device(device):
+            torch.cuda.manual_seed(seed)
+
+
 def build_action_mask(
     action: torch.Tensor,
     *,

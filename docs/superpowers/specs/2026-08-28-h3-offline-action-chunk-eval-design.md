@@ -1,6 +1,6 @@
 # FastWAM-H3 离线 Action Chunk 预测评测设计
 
-> 状态：代码已实现；服务器 GPU initialization smoke 和多卡一致性尚待验证。
+> 状态：代码与单卡 GPU initialization smoke 已验证；双卡一致性和 formal 评测尚待验证。
 >
 > 日期：2026-08-28
 >
@@ -500,6 +500,7 @@ mixed_precision=bf16
 load_text_encoder=false
 load_vae=true
 decode_video=false
+model_initialization_seed=42
 normalization=min/max-global
 ```
 
@@ -781,3 +782,25 @@ bash "$H3_ROOT/FastWAM-H3-action-eval/scripts/eval_h3_action_prediction_libero.s
 `report.json` 给出 pooled、macro-task、per-suite、per-task、per-horizon 和 per-dimension 指标；主比较字段是 `summary.macro_task.action_mae_normalized`。`rows.csv` 是逐样本诊断，`predictions_rankXX.pt` 保存可重算指标的张量。
 
 这些数值是离线 action chunk 误差，不是 LIBERO 仿真成功率。
+
+### 18.6 2026-08-29 实测证据
+
+在当前只暴露一张 `NVIDIA A800 80GB PCIe` 的 Pod 上完成：
+
+- 最终 CPU/契约回归：`231 passed, 1 warning`。warning 是已有的 `pynvml` 弃用提示。
+- smoke manifest：`$H3_ROOT/h3_action_eval_artifacts/manifests/smoke_schema5_8.json`。
+- manifest SHA256：`sha256:406e067f7ec71455c235088fac1c96b78e23b4e393db9b7770129d281fe4e436`。
+- stats SHA256：`sha256:120b3ca576927ed7df367be29dee1c11323c86335c186a0fbef07189f665a7de`。
+- condition fingerprint：`sha256:0813fe0db41983a36dc4d3de1cebbca230f704acc1687c9615c6e94ec3f15bbb`。
+- 修复后单卡运行 A：`$H3_ROOT/h3_action_eval_artifacts/action_prediction/initialization/seeded_a_20260829`。
+- 修复后单卡运行 B：`$H3_ROOT/h3_action_eval_artifacts/action_prediction/initialization/seeded_b_20260829`。
+- A/B 的 indices、flow seeds、normalized/raw prediction、target、mask、cache key、summary 和 contract 精确相同；`max_prediction_abs_diff=0.0`。
+- 每次输出 8 行 CSV 和 `[8,32,7]` prediction/target/mask shard，所有数值有限。
+- 报告正确写为 `formal=false`，blockers 是 `initialization_only`、`partial_condition_cache`、`smoke_sample_manifest`。
+
+实测同时发现并修复了两个只在迁移服务器上暴露的问题：
+
+1. venv 的 Python prefix 仍指向旧机器。launcher 现在根据 `PYTHON_BIN` 的真实目标设置 `PYTHONHOME`。
+2. initialization smoke 在模型构造前未固定 RNG，随机 H3 LoRA 初值导致相同 flow seed 仍跨运行变化。evaluator 现在在模型构造前固定 `model_initialization_seed=42`，并继续为每条样本只设置 CPU 和当前 GPU seed。
+
+TorchCodec 因当前 FFmpeg ABI 不匹配会警告并回退到 torchvision/PyAV；8 条严格样本均成功读取。当前 Pod 没有第二张可见 GPU，因此真实 `world_size=2` parity 尚未执行，不能写成已通过。

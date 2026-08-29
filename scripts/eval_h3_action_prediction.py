@@ -35,6 +35,7 @@ from fastwam.evaluation.h3_action_prediction import (
     load_sample_manifest,
     merge_worker_payloads,
     partition_manifest_rows,
+    seed_cpu_and_device,
     sha256_file,
     validate_eval_mode,
     validate_formal_checkpoint_payload,
@@ -104,12 +105,6 @@ def _contract_text(contract: dict[str, Any]) -> str:
             raise ValueError("evaluation contract values must be one line")
         lines.append(f"{key}={value}")
     return "\n".join(lines) + "\n"
-
-
-def _seed_cpu_and_device(seed: int, device: torch.device) -> None:
-    torch.default_generator.manual_seed(int(seed))
-    with torch.cuda.device(device):
-        torch.cuda.manual_seed(int(seed))
 
 
 def _validate_protocol(cfg: DictConfig) -> None:
@@ -368,6 +363,7 @@ def main(cfg: DictConfig) -> None:
             "load_vae": True,
             "decode_video": False,
             "rand_device": "cpu",
+            "model_initialization_seed": int(cfg.seed),
             "normalization": "min/max-global",
         }
         fingerprint = _contract_fingerprint(contract)
@@ -389,6 +385,7 @@ def main(cfg: DictConfig) -> None:
         gripper_raw_range = validate_gripper_raw_range(processor)
 
         model_dtype = _mixed_precision_to_model_dtype("bf16")
+        seed_cpu_and_device(int(cfg.seed), device)
         model = instantiate(cfg.model, model_dtype=model_dtype, device=str(device))
         if model.text_conditioner is not None or model.vae is None:
             raise RuntimeError(
@@ -446,7 +443,10 @@ def main(cfg: DictConfig) -> None:
                 torch.cuda.synchronize(device)
                 started = time.perf_counter()
                 with torch.random.fork_rng(devices=[device.index]):
-                    _seed_cpu_and_device(int(manifest_row["flow_seed"]), device)
+                    seed_cpu_and_device(
+                        int(manifest_row["flow_seed"]),
+                        device,
+                    )
                     with torch.autocast(
                         device_type="cuda",
                         dtype=torch.bfloat16,

@@ -18,6 +18,7 @@ from fastwam.evaluation.h3_action_prediction import (
     merge_worker_payloads,
     partition_manifest_rows,
     select_formal_samples,
+    seed_cpu_and_device,
     suite_name_from_dataset_dir,
     summarize_statistics,
     validate_formal_manifest_layout,
@@ -348,6 +349,16 @@ def _candidate(dataset_index, *, has_padding=False, cache_valid=True):
 def test_flow_seed_uses_only_stable_manifest_position():
     assert flow_seed_for_position(0, 0, 0) == 3600
     assert flow_seed_for_position(2, 3, 4) == 2_034_000
+
+
+def test_seed_cpu_and_device_repeats_cpu_parameter_initialization():
+    with torch.random.fork_rng():
+        seed_cpu_and_device(42, torch.device("cpu"))
+        first = torch.nn.Linear(4, 4).weight.detach().clone()
+        seed_cpu_and_device(42, torch.device("cpu"))
+        second = torch.nn.Linear(4, 4).weight.detach().clone()
+
+    assert torch.equal(first, second)
 
 
 @pytest.mark.parametrize("position", [(-1, 0, 0), (0, True, 0), (0, 0, -1)])

@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-08-28-h3-offline-action-chunk-eval-design.md`
 
-**Progress (2026-08-29):** Tasks 1-4 are implemented. Task 5 CPU regression and server GPU smoke/parity remain; formal evaluation remains blocked on a trained Scheme-A checkpoint, full schema-5 audit, and the committed 400-sample manifest.
+**Progress (2026-08-29):** Tasks 1-4 are implemented. Task 5 CPU regression (`231 passed`) and repeat single-A800 initialization smoke are verified with exact cross-run prediction equality. Two-GPU parity remains blocked because the current Pod exposes one GPU. Formal evaluation remains blocked on a trained Scheme-A checkpoint, full schema-5 audit, and the committed 400-sample manifest.
 
 ## Global Constraints
 
