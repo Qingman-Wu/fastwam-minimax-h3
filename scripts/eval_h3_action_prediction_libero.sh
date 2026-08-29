@@ -29,7 +29,8 @@ require_dir() {
 
 require_env H3_ROOT
 
-REPO_DIR="${REPO_DIR:-$H3_ROOT/FastWAM-H3-action-eval}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="${REPO_DIR:-$(cd "$SCRIPT_DIR/.." && pwd)}"
 MODE="${MODE:-initialization-smoke}"
 GPU_IDS="${GPU_IDS:-0}"
 PYTHON_BIN="${PYTHON_BIN:-$H3_ROOT/.venv-fastwam/bin/python}"

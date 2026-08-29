@@ -25,20 +25,27 @@ from fastwam.datasets.h3_condition_cache import (
     h3_condition_cache_path,
 )
 from fastwam.evaluation.h3_action_prediction import (
+    PINNED_FORMAL_MANIFEST_SHA256,
     SELECTION_PROTOCOL,
     TRAINING_SOURCE_COMMIT,
     build_action_mask,
+    build_dataset_identity,
     build_infer_kwargs,
+    cache_inventory_fingerprint,
     checkpoint_metadata,
     denormalize_action_pair,
+    ensure_fresh_output_directory,
     git_provenance,
     load_sample_manifest,
     merge_worker_payloads,
     partition_manifest_rows,
+    sample_has_padding,
+    sample_data_fingerprint,
     seed_cpu_and_device,
     sha256_file,
     validate_eval_mode,
     validate_formal_checkpoint_payload,
+    validate_formal_manifest_protocol,
     validate_gripper_raw_range,
     write_evaluation_outputs,
 )
@@ -148,7 +155,10 @@ def _dataset_config(
     return value
 
 
-def _cache_key_for_sample(cache_dir: Path, sample: dict[str, Any]) -> str:
+def _cache_identity_for_sample(
+    cache_dir: Path,
+    sample: dict[str, Any],
+) -> tuple[str, str]:
     path = h3_condition_cache_path(
         cache_dir,
         sample["video"][:, 0],
@@ -156,7 +166,7 @@ def _cache_key_for_sample(cache_dir: Path, sample: dict[str, Any]) -> str:
     )
     if not path.is_file():
         raise FileNotFoundError(f"missing schema-5 condition cache: {path}")
-    return path.name.removesuffix(H3_REFINED_CACHE_SUFFIX)
+    return path.name.removesuffix(H3_REFINED_CACHE_SUFFIX), sha256_file(path)
 
 
 def _stack_samples(
@@ -181,6 +191,14 @@ def _stack_samples(
         "dataset_indices": torch.tensor(
             [sample["dataset_index"] for sample in samples], dtype=torch.int64
         ),
+        "requested_dataset_indices": torch.tensor(
+            [sample["requested_dataset_index"] for sample in samples],
+            dtype=torch.int64,
+        ),
+        "resolved_dataset_indices": torch.tensor(
+            [sample["resolved_dataset_index"] for sample in samples],
+            dtype=torch.int64,
+        ),
         "flow_seeds": torch.tensor(
             [sample["flow_seed"] for sample in samples], dtype=torch.int64
         ),
@@ -188,6 +206,12 @@ def _stack_samples(
         "tasks": [sample["task"] for sample in samples],
         "condition_cache_keys": [
             sample["condition_cache_key"] for sample in samples
+        ],
+        "condition_cache_payload_sha256": [
+            sample["condition_cache_payload_sha256"] for sample in samples
+        ],
+        "sample_fingerprints": [
+            sample["sample_fingerprint"] for sample in samples
         ],
         "inference_wall_seconds": [
             sample["inference_wall_seconds"] for sample in samples
@@ -208,10 +232,20 @@ def _stack_samples(
 
 def _unstack_worker_payload(payload: dict[str, Any]) -> dict[str, Any]:
     count = int(payload["dataset_indices"].numel())
+    index_fields = (
+        "dataset_indices",
+        "requested_dataset_indices",
+        "resolved_dataset_indices",
+        "flow_seeds",
+    )
+    if any(int(payload[field].numel()) != count for field in index_fields):
+        raise ValueError("prediction shard index metadata lengths are incompatible")
     fields = (
         "suites",
         "tasks",
         "condition_cache_keys",
+        "condition_cache_payload_sha256",
+        "sample_fingerprints",
         "inference_wall_seconds",
         "peak_allocated_gib",
         "peak_reserved_gib",
@@ -232,10 +266,20 @@ def _unstack_worker_payload(payload: dict[str, Any]) -> dict[str, Any]:
         samples.append(
             {
                 "dataset_index": int(payload["dataset_indices"][index].item()),
+                "requested_dataset_index": int(
+                    payload["requested_dataset_indices"][index].item()
+                ),
+                "resolved_dataset_index": int(
+                    payload["resolved_dataset_indices"][index].item()
+                ),
                 "flow_seed": int(payload["flow_seeds"][index].item()),
                 "suite": payload["suites"][index],
                 "task": payload["tasks"][index],
                 "condition_cache_key": payload["condition_cache_keys"][index],
+                "condition_cache_payload_sha256": payload[
+                    "condition_cache_payload_sha256"
+                ][index],
+                "sample_fingerprint": payload["sample_fingerprints"][index],
                 "inference_wall_seconds": payload["inference_wall_seconds"][index],
                 "peak_allocated_gib": payload["peak_allocated_gib"][index],
                 "peak_reserved_gib": payload["peak_reserved_gib"][index],
@@ -307,12 +351,44 @@ def main(cfg: DictConfig) -> None:
         if not isinstance(condition_fingerprint, str):
             raise ValueError("condition cache manifest is missing its fingerprint")
         stats_sha = sha256_file(stats_path)
+        condition_inventory_fingerprint = cache_inventory_fingerprint(cache_dir)
+
+        dataset = instantiate(
+            _dataset_config(
+                cfg,
+                stats_path=stats_path,
+                condition_cache_dir=cache_dir,
+            )
+        )
+        strict_getter = getattr(dataset, "get_strict", None)
+        if not callable(strict_getter):
+            raise TypeError("H3 action evaluation requires dataset.get_strict(index)")
+        multi_dataset = dataset.lerobot_dataset.multi_dataset
+        dataset_names = [str(name) for name in multi_dataset.ds_names]
+        dataset_lengths = [
+            int(value.num_frames) for value in multi_dataset._datasets
+        ]
+        if sum(dataset_lengths) != len(dataset):
+            raise ValueError(
+                "underlying dataset lengths do not match concatenated dataset"
+            )
+        dataset_identity = build_dataset_identity(dataset_names, dataset_lengths)
+        processor = dataset.lerobot_dataset.processor
+        gripper_raw_range = validate_gripper_raw_range(processor)
+
         manifest, manifest_sha = load_sample_manifest(
             manifest_path,
             expected_dataset_stats_sha256=stats_sha,
             expected_condition_manifest_fingerprint=condition_fingerprint,
+            expected_dataset_fingerprint=dataset_identity["fingerprint"],
             expected_sample_count=expected_sample_count,
         )
+        if mode == "formal":
+            validate_formal_manifest_protocol(
+                manifest["samples"],
+                manifest_sha256=manifest_sha,
+                pinned_manifest_sha256=PINNED_FORMAL_MANIFEST_SHA256,
+            )
         provenance = git_provenance()
 
         checkpoint_value = eval_cfg.get("checkpoint_path")
@@ -328,16 +404,21 @@ def main(cfg: DictConfig) -> None:
             else Path(str(audit_value)).expanduser().resolve()
         )
         condition_audit = None
+        audit_sha = None
         if audit_path is not None:
             if not audit_path.is_file():
                 raise FileNotFoundError(f"condition audit not found: {audit_path}")
             condition_audit = _json_load(audit_path)
+            audit_sha = sha256_file(audit_path)
         initialization_only, formal_blockers = validate_eval_mode(
             mode=mode,
             checkpoint_path=checkpoint_path,
             sample_count=len(manifest["samples"]),
             git_dirty=bool(provenance["dirty"]),
             condition_audit=condition_audit,
+            condition_cache_dir=cache_dir,
+            condition_manifest_fingerprint=condition_fingerprint,
+            condition_inventory_fingerprint=condition_inventory_fingerprint,
         )
         if mode == "formal":
             training_stats_sha = eval_cfg.get("training_dataset_stats_sha256")
@@ -346,13 +427,63 @@ def main(cfg: DictConfig) -> None:
                     "formal evaluation requires the exact training dataset stats SHA256"
                 )
 
+        model_dtype = _mixed_precision_to_model_dtype("bf16")
+        seed_cpu_and_device(int(cfg.seed), device)
+        model = instantiate(cfg.model, model_dtype=model_dtype, device=str(device))
+        if model.text_conditioner is not None or model.vae is None:
+            raise RuntimeError(
+                "H3 evaluator model must have text encoder disabled and VAE loaded"
+            )
+        checkpoint_report: dict[str, Any]
+        if checkpoint_path is None:
+            action_init = Path(
+                str(cfg.model.action_dit_pretrained_path)
+            ).expanduser().resolve()
+            action_init_sha = sha256_file(action_init)
+            checkpoint_report = {
+                "initialization_only": True,
+                "action_initialization": {
+                    "path": str(action_init),
+                    "size_bytes": action_init.stat().st_size,
+                    "sha256": action_init_sha,
+                },
+            }
+        else:
+            checkpoint_payload = model.load_checkpoint(checkpoint_path)
+            validate_formal_checkpoint_payload(checkpoint_payload)
+            checkpoint_sha = sha256_file(checkpoint_path)
+            checkpoint_report = checkpoint_metadata(
+                checkpoint_path,
+                checkpoint_payload,
+                file_sha256=checkpoint_sha,
+            )
+            del checkpoint_payload
+        checkpoint_report["base_h3_fingerprint"] = model.base_h3_fingerprint
+        model.eval()
+
+        if checkpoint_path is None:
+            evaluated_weights = checkpoint_report["action_initialization"]
+            evaluated_weights_kind = "action-initialization"
+        else:
+            evaluated_weights = checkpoint_report
+            evaluated_weights_kind = "scheme-a-checkpoint"
         contract = {
             "evaluation": "h3-offline-action-chunk-v1",
             "mode": mode,
             "training_source_commit": TRAINING_SOURCE_COMMIT,
+            "evaluator_commit": provenance["commit"],
+            "evaluator_dirty": provenance["dirty"],
+            "evaluator_sha256": provenance["evaluator_sha256"],
             "sample_manifest_sha256": manifest_sha,
+            "dataset_fingerprint": dataset_identity["fingerprint"],
             "dataset_stats_sha256": stats_sha,
             "condition_manifest_fingerprint": condition_fingerprint,
+            "condition_inventory_fingerprint": condition_inventory_fingerprint,
+            "condition_audit_sha256": audit_sha,
+            "evaluated_weights_kind": evaluated_weights_kind,
+            "evaluated_weights_sha256": evaluated_weights["sha256"],
+            "evaluated_weights_size_bytes": evaluated_weights["size_bytes"],
+            "base_h3_fingerprint": model.base_h3_fingerprint,
             "num_samples": len(manifest["samples"]),
             "num_video_frames": 5,
             "action_horizon": 32,
@@ -368,52 +499,12 @@ def main(cfg: DictConfig) -> None:
         }
         fingerprint = _contract_fingerprint(contract)
         if rank == 0:
-            _atomic_write_text(output_dir / "EVAL_CONTRACT.txt", _contract_text(contract))
+            ensure_fresh_output_directory(output_dir)
+            _atomic_write_text(
+                output_dir / "EVAL_CONTRACT.txt",
+                _contract_text(contract),
+            )
         _barrier(world_size)
-
-        dataset = instantiate(
-            _dataset_config(
-                cfg,
-                stats_path=stats_path,
-                condition_cache_dir=cache_dir,
-            )
-        )
-        strict_getter = getattr(dataset, "get_strict", None)
-        if not callable(strict_getter):
-            raise TypeError("H3 action evaluation requires dataset.get_strict(index)")
-        processor = dataset.lerobot_dataset.processor
-        gripper_raw_range = validate_gripper_raw_range(processor)
-
-        model_dtype = _mixed_precision_to_model_dtype("bf16")
-        seed_cpu_and_device(int(cfg.seed), device)
-        model = instantiate(cfg.model, model_dtype=model_dtype, device=str(device))
-        if model.text_conditioner is not None or model.vae is None:
-            raise RuntimeError(
-                "H3 evaluator model must have text encoder disabled and VAE loaded"
-            )
-        checkpoint_report: dict[str, Any]
-        if checkpoint_path is None:
-            action_init = Path(
-                str(cfg.model.action_dit_pretrained_path)
-            ).expanduser().resolve()
-            checkpoint_report = {
-                "initialization_only": True,
-                "action_initialization": {
-                    "path": str(action_init),
-                    "size_bytes": action_init.stat().st_size,
-                    "sha256": sha256_file(action_init),
-                },
-            }
-        else:
-            checkpoint_payload = model.load_checkpoint(checkpoint_path)
-            validate_formal_checkpoint_payload(checkpoint_payload)
-            checkpoint_report = checkpoint_metadata(
-                checkpoint_path,
-                checkpoint_payload,
-            )
-            del checkpoint_payload
-        checkpoint_report["base_h3_fingerprint"] = model.base_h3_fingerprint
-        model.eval()
 
         local_rows = partition_manifest_rows(
             manifest["samples"],
@@ -425,11 +516,26 @@ def main(cfg: DictConfig) -> None:
             dataset_index = int(manifest_row["dataset_index"])
             try:
                 sample = strict_getter(dataset_index)
+                if mode == "formal" and sample_has_padding(sample):
+                    raise ValueError("formal evaluation sample contains padding")
                 if str(sample.get("prompt")) != manifest_row["task"]:
                     raise ValueError("dataset task does not match sample manifest")
-                cache_key = _cache_key_for_sample(cache_dir, sample)
+                cache_key, cache_payload_sha256 = _cache_identity_for_sample(
+                    cache_dir,
+                    sample,
+                )
                 if cache_key != manifest_row["condition_cache_key"]:
                     raise ValueError("condition cache key does not match sample manifest")
+                if (
+                    cache_payload_sha256
+                    != manifest_row["condition_cache_payload_sha256"]
+                ):
+                    raise ValueError(
+                        "condition cache payload does not match sample manifest"
+                    )
+                runtime_sample_fingerprint = sample_data_fingerprint(sample)
+                if runtime_sample_fingerprint != manifest_row["sample_fingerprint"]:
+                    raise ValueError("dataset sample does not match sample manifest")
                 infer_kwargs = build_infer_kwargs(
                     sample,
                     flow_seed=int(manifest_row["flow_seed"]),
@@ -473,6 +579,8 @@ def main(cfg: DictConfig) -> None:
                 local_samples.append(
                     {
                         **manifest_row,
+                        "requested_dataset_index": dataset_index,
+                        "resolved_dataset_index": dataset_index,
                         "pred_normalized": pred_normalized,
                         "target_normalized": target_normalized,
                         "pred_raw": pred_raw,
@@ -506,6 +614,12 @@ def main(cfg: DictConfig) -> None:
             "contract_fingerprint": fingerprint,
             "sample_count": len(local_samples),
             "dataset_indices": [row["dataset_index"] for row in local_samples],
+            "requested_dataset_indices": [
+                row["requested_dataset_index"] for row in local_samples
+            ],
+            "resolved_dataset_indices": [
+                row["resolved_dataset_index"] for row in local_samples
+            ],
             "cuda_device": str(device),
             "cuda_name": torch.cuda.get_device_name(device),
         }
@@ -549,6 +663,7 @@ def main(cfg: DictConfig) -> None:
                     "sample_manifest_path": str(manifest_path.resolve()),
                     "sample_manifest_sha256": manifest_sha,
                     "sample_count": len(manifest["samples"]),
+                    "identity": dataset_identity,
                     "initialization_only": initialization_only,
                     "gripper_raw_range": list(gripper_raw_range),
                 },
@@ -556,10 +671,9 @@ def main(cfg: DictConfig) -> None:
                     "path": str(cache_dir),
                     "schema_version": condition_manifest.get("schema_version"),
                     "manifest_fingerprint": condition_fingerprint,
+                    "inventory_fingerprint": condition_inventory_fingerprint,
                     "audit_path": None if audit_path is None else str(audit_path),
-                    "audit_sha256": (
-                        None if audit_path is None else sha256_file(audit_path)
-                    ),
+                    "audit_sha256": audit_sha,
                 },
                 "runtime": {
                     "world_size": world_size,

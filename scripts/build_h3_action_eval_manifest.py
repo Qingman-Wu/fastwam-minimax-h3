@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 import hydra
-import torch
 from hydra.utils import instantiate
 from omegaconf import DictConfig, OmegaConf
 from tqdm import tqdm
@@ -21,7 +20,10 @@ from fastwam.datasets.h3_condition_cache import (
 from fastwam.evaluation.h3_action_prediction import (
     MANIFEST_SCHEMA_VERSION,
     SELECTION_PROTOCOL,
+    build_dataset_identity,
     locate_dataset_index,
+    sample_has_padding,
+    sample_data_fingerprint,
     select_formal_samples,
     sha256_file,
     suite_name_from_dataset_dir,
@@ -35,21 +37,10 @@ from fastwam.utils.logging_config import setup_logging
 register_default_resolvers()
 
 
-def _has_padding(sample: dict[str, Any]) -> bool:
-    for key in (
-        "action_is_pad",
-        "action_dim_is_pad",
-        "image_is_pad",
-        "proprio_is_pad",
-        "proprio_dim_is_pad",
-    ):
-        value = sample.get(key)
-        if value is not None and bool(torch.as_tensor(value).bool().any().item()):
-            return True
-    return False
-
-
-def _cache_key_for_sample(cache_dir: Path, sample: dict[str, Any]) -> str:
+def _cache_identity_for_sample(
+    cache_dir: Path,
+    sample: dict[str, Any],
+) -> tuple[str, str]:
     path = h3_condition_cache_path(
         cache_dir,
         sample["video"][:, 0],
@@ -62,7 +53,7 @@ def _cache_key_for_sample(cache_dir: Path, sample: dict[str, Any]) -> str:
     cache_key = path.name.removesuffix(H3_REFINED_CACHE_SUFFIX)
     if len(cache_key) != 64:
         raise ValueError(f"invalid schema-5 cache filename: {path.name}")
-    return cache_key
+    return cache_key, sha256_file(path)
 
 
 @hydra.main(config_path="../configs", config_name="train", version_base="1.3")
@@ -106,6 +97,7 @@ def main(cfg: DictConfig) -> None:
     dataset_lengths = [int(value.num_frames) for value in multi_dataset._datasets]
     if sum(dataset_lengths) != len(dataset):
         raise ValueError("underlying dataset lengths do not match concatenated dataset")
+    dataset_identity = build_dataset_identity(dataset_names, dataset_lengths)
 
     indices = range(8) if mode == "smoke" else range(len(dataset))
     candidates = []
@@ -118,13 +110,18 @@ def main(cfg: DictConfig) -> None:
             dataset_lengths=dataset_lengths,
         )
         sample = strict_getter(dataset_index)
-        cache_key = _cache_key_for_sample(cache_dir, sample)
+        cache_key, cache_payload_sha256 = _cache_identity_for_sample(
+            cache_dir,
+            sample,
+        )
         candidate = {
             "dataset_index": int(dataset_index),
             "suite": suite_name_from_dataset_dir(dataset_name),
             "task": str(sample["prompt"]),
             "condition_cache_key": cache_key,
-            "has_padding": _has_padding(sample),
+            "condition_cache_payload_sha256": cache_payload_sha256,
+            "sample_fingerprint": sample_data_fingerprint(sample),
+            "has_padding": sample_has_padding(sample),
             "cache_valid": True,
         }
         if mode == "smoke":
@@ -154,6 +151,7 @@ def main(cfg: DictConfig) -> None:
         "condition_manifest_fingerprint": condition_manifest[
             "manifest_fingerprint"
         ],
+        "dataset_fingerprint": dataset_identity["fingerprint"],
         "samples": samples,
     }
     write_sample_manifest(output_path, payload)

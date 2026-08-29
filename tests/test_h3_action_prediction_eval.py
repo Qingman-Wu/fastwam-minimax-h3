@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import json
 from pathlib import Path
 
@@ -8,20 +9,26 @@ import torch
 from fastwam.evaluation.h3_action_prediction import (
     build_infer_kwargs,
     build_action_mask,
+    build_dataset_identity,
+    cache_inventory_fingerprint,
     checkpoint_metadata,
     compute_sample_statistics,
     denormalize_action_pair,
+    ensure_fresh_output_directory,
     flow_seed_for_position,
     git_provenance,
     locate_dataset_index,
     load_sample_manifest,
     merge_worker_payloads,
     partition_manifest_rows,
+    sample_has_padding,
+    sample_data_fingerprint,
     select_formal_samples,
     seed_cpu_and_device,
     suite_name_from_dataset_dir,
     summarize_statistics,
     validate_formal_manifest_layout,
+    validate_formal_manifest_protocol,
     validate_gripper_raw_range,
     validate_eval_mode,
     validate_formal_checkpoint_payload,
@@ -113,6 +120,7 @@ def test_sample_statistics_match_hand_calculated_errors():
         "close_support": 1,
     }
     assert stats["range"] == {"violations": 1, "support": 7}
+    assert stats["non_finite_count"] == 0
 
 
 def test_direction_statistics_exclude_zero_targets_and_count_zero_prediction_wrong():
@@ -341,6 +349,8 @@ def _candidate(dataset_index, *, has_padding=False, cache_valid=True):
         "suite": "libero_spatial",
         "task": "task-a",
         "condition_cache_key": f"{dataset_index:064x}",
+        "condition_cache_payload_sha256": "sha256:" + "d" * 64,
+        "sample_fingerprint": "sha256:" + "e" * 64,
         "has_padding": has_padding,
         "cache_valid": cache_valid,
     }
@@ -409,12 +419,15 @@ def _manifest_payload():
         "selection_protocol": "fastwam-h3-action-eval-v1",
         "dataset_stats_sha256": f"sha256:{'a' * 64}",
         "condition_manifest_fingerprint": f"sha256:{'b' * 64}",
+        "dataset_fingerprint": f"sha256:{'f' * 64}",
         "samples": [
             {
                 "dataset_index": 0,
                 "suite": "libero_spatial",
                 "task": "task-a",
                 "condition_cache_key": "c" * 64,
+                "condition_cache_payload_sha256": f"sha256:{'d' * 64}",
+                "sample_fingerprint": f"sha256:{'e' * 64}",
                 "flow_seed": 3600,
             }
         ],
@@ -429,6 +442,7 @@ def test_manifest_round_trip_validates_identities_and_hashes_bytes(tmp_path: Pat
         path,
         expected_dataset_stats_sha256=f"sha256:{'a' * 64}",
         expected_condition_manifest_fingerprint=f"sha256:{'b' * 64}",
+        expected_dataset_fingerprint=f"sha256:{'f' * 64}",
         expected_sample_count=1,
     )
 
@@ -455,6 +469,12 @@ def test_manifest_round_trip_validates_identities_and_hashes_bytes(tmp_path: Pat
             "condition manifest",
         ),
         (
+            lambda payload: payload.update(
+                dataset_fingerprint=f"sha256:{'e' * 64}"
+            ),
+            "dataset identity",
+        ),
+        (
             lambda payload: payload["samples"].append(
                 dict(payload["samples"][0])
             ),
@@ -477,6 +497,7 @@ def test_manifest_rejects_wrong_schema_identity_or_duplicates(
             path,
             expected_dataset_stats_sha256=f"sha256:{'a' * 64}",
             expected_condition_manifest_fingerprint=f"sha256:{'b' * 64}",
+            expected_dataset_fingerprint=f"sha256:{'f' * 64}",
             expected_sample_count=len(payload["samples"]),
         )
 
@@ -490,23 +511,34 @@ def test_manifest_rejects_json_nan(tmp_path: Path):
             path,
             expected_dataset_stats_sha256=f"sha256:{'a' * 64}",
             expected_condition_manifest_fingerprint=f"sha256:{'b' * 64}",
+            expected_dataset_fingerprint=f"sha256:{'f' * 64}",
             expected_sample_count=1,
         )
 
 
-def _passing_formal_audit():
+def _passing_formal_audit(cache_dir="/cache"):
     return {
+        "schema_version": 3,
+        "passed": True,
         "formal_cache_gate_passed": True,
+        "formal_gate_passed": True,
         "complete_file_audit": True,
         "complete_reference_audit": True,
+        "dataset_reference_audit_enabled": True,
+        "strict_getter_used": True,
         "dataset_length": 277713,
         "expected_sample_count": 277713,
+        "audited_sample_count": 277713,
         "replacement_count": 0,
         "strict_lower_fetch_error_count": 0,
+        "orphan_cache_file_count": 0,
         "file_errors": [],
         "reference_errors": [],
         "missing_referenced_files": [],
         "foreign_cache_files": [],
+        "cache_dir": str(Path(cache_dir).resolve()),
+        "cache_inventory_fingerprint": "sha256:" + "c" * 64,
+        "manifest": {"manifest_fingerprint": "sha256:" + "b" * 64},
     }
 
 
@@ -541,13 +573,18 @@ def test_checkpoint_smoke_requires_checkpoint(tmp_path: Path):
 def test_formal_mode_accepts_only_complete_clean_request(tmp_path: Path):
     checkpoint = tmp_path / "step.pt"
     checkpoint.write_bytes(b"checkpoint")
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
 
     initialization_only, blockers = validate_eval_mode(
         mode="formal",
         checkpoint_path=checkpoint,
         sample_count=400,
         git_dirty=False,
-        condition_audit=_passing_formal_audit(),
+        condition_audit=_passing_formal_audit(cache_dir),
+        condition_cache_dir=cache_dir,
+        condition_manifest_fingerprint="sha256:" + "b" * 64,
+        condition_inventory_fingerprint="sha256:" + "c" * 64,
     )
 
     assert initialization_only is False
@@ -560,6 +597,7 @@ def test_formal_mode_accepts_only_complete_clean_request(tmp_path: Path):
         (399, False, {}, "400 samples"),
         (400, True, {}, "clean Git worktree"),
         (400, False, {"complete_file_audit": False}, "full schema-5 cache audit"),
+        (400, False, {"formal_gate_passed": False}, "full schema-5 cache audit"),
         (400, False, {"reference_errors": [{"bad": True}]}, "full schema-5 cache audit"),
     ],
 )
@@ -572,7 +610,9 @@ def test_formal_mode_rejects_incomplete_request(
 ):
     checkpoint = tmp_path / "step.pt"
     checkpoint.write_bytes(b"checkpoint")
-    audit = _passing_formal_audit()
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    audit = _passing_formal_audit(cache_dir)
     audit.update(audit_update)
 
     with pytest.raises(ValueError, match=message):
@@ -582,7 +622,69 @@ def test_formal_mode_rejects_incomplete_request(
             sample_count=sample_count,
             git_dirty=git_dirty,
             condition_audit=audit,
+            condition_cache_dir=cache_dir,
+            condition_manifest_fingerprint="sha256:" + "b" * 64,
+            condition_inventory_fingerprint="sha256:" + "c" * 64,
         )
+
+
+@pytest.mark.parametrize(
+    ("audit_update", "argument_update"),
+    [
+        ({"schema_version": 2}, {}),
+        ({"audited_sample_count": 277712}, {}),
+        ({"strict_getter_used": False}, {}),
+        ({"orphan_cache_file_count": 1}, {}),
+        ({"cache_dir": "/different-cache"}, {}),
+        (
+            {},
+            {"condition_manifest_fingerprint": "sha256:" + "d" * 64},
+        ),
+        (
+            {},
+            {"condition_inventory_fingerprint": "sha256:" + "d" * 64},
+        ),
+    ],
+)
+def test_formal_mode_binds_audit_to_active_cache(
+    tmp_path,
+    audit_update,
+    argument_update,
+):
+    checkpoint = tmp_path / "step.pt"
+    checkpoint.write_bytes(b"checkpoint")
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    audit = _passing_formal_audit(cache_dir)
+    audit.update(audit_update)
+    arguments = {
+        "mode": "formal",
+        "checkpoint_path": checkpoint,
+        "sample_count": 400,
+        "git_dirty": False,
+        "condition_audit": audit,
+        "condition_cache_dir": cache_dir,
+        "condition_manifest_fingerprint": "sha256:" + "b" * 64,
+        "condition_inventory_fingerprint": "sha256:" + "c" * 64,
+    }
+    arguments.update(argument_update)
+
+    with pytest.raises(ValueError, match="full schema-5 cache audit"):
+        validate_eval_mode(**arguments)
+
+
+def test_cache_inventory_fingerprint_changes_with_directory_inventory(tmp_path):
+    first = tmp_path / "a.pt"
+    first.write_bytes(b"abc")
+    initial = cache_inventory_fingerprint(tmp_path)
+
+    (tmp_path / "b.pt").write_bytes(b"def")
+    with_added_file = cache_inventory_fingerprint(tmp_path)
+    first.write_bytes(b"longer")
+    with_changed_file = cache_inventory_fingerprint(tmp_path)
+
+    assert initial.startswith("sha256:")
+    assert len({initial, with_added_file, with_changed_file}) == 3
 
 
 @pytest.mark.parametrize(
@@ -691,28 +793,125 @@ def test_locate_dataset_index_rejects_out_of_range_index():
 
 
 def test_formal_manifest_layout_requires_four_suites_ten_tasks_ten_samples():
-    rows = []
-    for suite in (
-        "libero_spatial",
-        "libero_object",
-        "libero_goal",
-        "libero_10",
-    ):
-        for task_id in range(10):
-            for sample_id in range(10):
-                rows.append(
-                    {
-                        "suite": suite,
-                        "task": f"task-{task_id}",
-                        "dataset_index": len(rows),
-                        "sample_id": sample_id,
-                    }
-                )
+    rows = _valid_formal_rows()
 
     validate_formal_manifest_layout(rows)
 
     with pytest.raises(ValueError, match="400 rows"):
         validate_formal_manifest_layout(rows[:-1])
+
+
+def _selection_digest_literal(suite, task, dataset_index):
+    value = (
+        f"fastwam-h3-action-eval-v1\0{suite}\0{task}\0{dataset_index}"
+    )
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _valid_formal_rows():
+    rows = []
+    next_dataset_index = 0
+    for suite_id, suite in enumerate(
+        sorted(
+            (
+                "libero_spatial",
+                "libero_object",
+                "libero_goal",
+                "libero_10",
+            )
+        )
+    ):
+        for task_id in range(10):
+            task = f"task-{task_id:02d}"
+            candidates = []
+            for _ in range(10):
+                dataset_index = next_dataset_index
+                next_dataset_index += 1
+                candidates.append(
+                    (
+                        _selection_digest_literal(
+                            suite,
+                            task,
+                            dataset_index,
+                        ),
+                        dataset_index,
+                    )
+                )
+            for sample_id, (selection_digest, dataset_index) in enumerate(
+                sorted(candidates)
+            ):
+                rows.append(
+                    {
+                        "suite": suite,
+                        "task": task,
+                        "dataset_index": dataset_index,
+                        "selection_digest": selection_digest,
+                        "flow_seed": (
+                            3600
+                            + suite_id * 1_000_000
+                            + task_id * 10_000
+                            + sample_id * 100
+                        ),
+                    }
+                )
+    return rows
+
+
+@pytest.mark.parametrize("mutation", ["seed", "digest", "order"])
+def test_formal_manifest_layout_rejects_protocol_mutation(mutation):
+    rows = _valid_formal_rows()
+    if mutation == "seed":
+        rows[0]["flow_seed"] += 1
+    elif mutation == "digest":
+        rows[0]["selection_digest"] = "f" * 64
+    else:
+        rows[0], rows[1] = rows[1], rows[0]
+
+    with pytest.raises(ValueError, match="formal manifest protocol"):
+        validate_formal_manifest_layout(rows)
+
+
+def test_formal_manifest_protocol_requires_pinned_committed_sha():
+    rows = _valid_formal_rows()
+    manifest_sha = "sha256:" + "a" * 64
+
+    validate_formal_manifest_protocol(
+        rows,
+        manifest_sha256=manifest_sha,
+        pinned_manifest_sha256=manifest_sha,
+    )
+
+    with pytest.raises(ValueError, match="not pinned"):
+        validate_formal_manifest_protocol(
+            rows,
+            manifest_sha256=manifest_sha,
+            pinned_manifest_sha256=None,
+        )
+    with pytest.raises(ValueError, match="committed formal manifest"):
+        validate_formal_manifest_protocol(
+            rows,
+            manifest_sha256=manifest_sha,
+            pinned_manifest_sha256="sha256:" + "b" * 64,
+        )
+
+
+def test_sample_has_padding_checks_every_runtime_padding_mask():
+    clean = {
+        key: torch.zeros(2, dtype=torch.bool)
+        for key in (
+            "action_is_pad",
+            "action_dim_is_pad",
+            "image_is_pad",
+            "proprio_is_pad",
+            "proprio_dim_is_pad",
+        )
+    }
+    assert sample_has_padding(clean) is False
+
+    for key in clean:
+        padded = {name: value.clone() for name, value in clean.items()}
+        padded[key][0] = True
+        assert sample_has_padding(padded) is True
 
 
 def test_partition_is_stable_across_world_sizes():
@@ -798,6 +997,64 @@ def test_infer_kwargs_reject_incompatible_sample_contract(
         build_infer_kwargs(sample, flow_seed=3600)
 
 
+def test_sample_data_fingerprint_binds_target_proprio_and_padding():
+    sample = _infer_sample()
+    sample["action_is_pad"] = torch.zeros(32, dtype=torch.bool)
+    initial = sample_data_fingerprint(sample)
+
+    changed_action = {
+        key: value.clone() if isinstance(value, torch.Tensor) else value
+        for key, value in sample.items()
+    }
+    changed_action["action"][0, 0] += 1
+    changed_padding = {
+        key: value.clone() if isinstance(value, torch.Tensor) else value
+        for key, value in sample.items()
+    }
+    changed_padding["action_is_pad"][0] = True
+
+    assert initial.startswith("sha256:")
+    assert sample_data_fingerprint(sample) == initial
+    assert sample_data_fingerprint(changed_action) != initial
+    assert sample_data_fingerprint(changed_padding) != initial
+
+
+def test_dataset_identity_binds_metadata_and_lengths(tmp_path: Path):
+    dataset_dir = tmp_path / "libero_spatial_no_noops_lerobot"
+    metadata_dir = dataset_dir / "meta"
+    metadata_dir.mkdir(parents=True)
+    for filename in (
+        "info.json",
+        "tasks.jsonl",
+        "episodes.jsonl",
+        "episodes_stats.jsonl",
+    ):
+        (metadata_dir / filename).write_text(f"{filename}\n")
+
+    initial = build_dataset_identity([str(dataset_dir)], [123])
+    repeated = build_dataset_identity([str(dataset_dir)], [123])
+    changed_length = build_dataset_identity([str(dataset_dir)], [124])
+    (metadata_dir / "tasks.jsonl").write_text("changed\n")
+    changed_metadata = build_dataset_identity([str(dataset_dir)], [123])
+
+    assert initial == repeated
+    assert initial["fingerprint"].startswith("sha256:")
+    assert initial["datasets"][0]["suite"] == "libero_spatial"
+    assert initial["datasets"][0]["length"] == 123
+    assert changed_length["fingerprint"] != initial["fingerprint"]
+    assert changed_metadata["fingerprint"] != initial["fingerprint"]
+
+
+def test_output_directory_must_be_new_or_empty(tmp_path: Path):
+    output_dir = tmp_path / "run"
+    ensure_fresh_output_directory(output_dir)
+    assert output_dir.is_dir()
+
+    (output_dir / "old-report.json").write_text("{}")
+    with pytest.raises(FileExistsError, match="output directory is not empty"):
+        ensure_fresh_output_directory(output_dir)
+
+
 def _worker_merge_fixture():
     manifest_rows = [
         {
@@ -806,6 +1063,8 @@ def _worker_merge_fixture():
             "task": "task-a",
             "flow_seed": 3600,
             "condition_cache_key": "a" * 64,
+            "condition_cache_payload_sha256": "sha256:" + "a" * 64,
+            "sample_fingerprint": "sha256:" + "d" * 64,
         },
         {
             "dataset_index": 1,
@@ -813,6 +1072,8 @@ def _worker_merge_fixture():
             "task": "task-b",
             "flow_seed": 3700,
             "condition_cache_key": "b" * 64,
+            "condition_cache_payload_sha256": "sha256:" + "b" * 64,
+            "sample_fingerprint": "sha256:" + "e" * 64,
         },
         {
             "dataset_index": 9,
@@ -820,6 +1081,8 @@ def _worker_merge_fixture():
             "task": "task-b",
             "flow_seed": 3800,
             "condition_cache_key": "c" * 64,
+            "condition_cache_payload_sha256": "sha256:" + "c" * 64,
+            "sample_fingerprint": "sha256:" + "f" * 64,
         },
     ]
 
@@ -880,6 +1143,9 @@ def test_worker_merge_orders_manifest_and_pools_sufficient_statistics():
         pytest.approx(2.0)
     )
     assert merged["summary"]["macro_task"]["task_count"] == 2
+    assert merged["summary"]["pooled_overall"]["non_finite_count"] == 0
+    assert merged["summary"]["non_finite_count"] == 0
+    assert isinstance(merged["summary"]["macro_task"]["non_finite_count"], int)
     assert set(merged["summary"]["by_task"]) == {
         "libero_spatial/task-a",
         "libero_spatial/task-b",
@@ -915,12 +1181,16 @@ def test_worker_merge_rejects_invalid_shards(mutation, message):
         )
 
 
-def _report_metadata():
+def _report_metadata(contract=None):
     return {
         "formal": False,
         "formal_blockers": ["initialization_only"],
         "provenance": {"commit": "abc"},
-        "contract": {"mode": "initialization-smoke"},
+        "contract": (
+            {"mode": "initialization-smoke"}
+            if contract is None
+            else contract
+        ),
         "checkpoint": {"initialization_only": True},
         "dataset": {"sample_count": 3},
         "condition_cache": {"schema_version": 5},
@@ -937,15 +1207,16 @@ def test_report_and_csv_outputs_follow_strict_contract(tmp_path: Path):
         expected_contract_fingerprint="sha256:" + "d" * 64,
     )
 
+    contract = {
+        "evaluation": "h3-offline-action-chunk-v1",
+        "mode": "initialization-smoke",
+        "num_samples": 3,
+    }
     write_evaluation_outputs(
         tmp_path,
         merged=merged,
-        report_metadata=_report_metadata(),
-        contract={
-            "evaluation": "h3-offline-action-chunk-v1",
-            "mode": "initialization-smoke",
-            "num_samples": 3,
-        },
+        report_metadata=_report_metadata(contract),
+        contract=contract,
     )
 
     report = json.loads((tmp_path / "report.json").read_text())
@@ -969,7 +1240,8 @@ def test_report_and_csv_outputs_follow_strict_contract(tmp_path: Path):
 
 
 def test_report_rejects_nan_without_leaving_partial_files(tmp_path: Path):
-    metadata = _report_metadata()
+    contract = {"evaluation": "h3-offline-action-chunk-v1"}
+    metadata = _report_metadata(contract)
     metadata["runtime"]["wall_seconds"] = float("nan")
 
     with pytest.raises(ValueError, match="JSON"):
@@ -977,8 +1249,18 @@ def test_report_rejects_nan_without_leaving_partial_files(tmp_path: Path):
             tmp_path,
             merged={"samples": [], "rows": [], "summary": {}},
             report_metadata=metadata,
-            contract={"evaluation": "h3-offline-action-chunk-v1"},
+            contract=contract,
         )
 
     assert not (tmp_path / "report.json").exists()
     assert not list(tmp_path.glob(".*.tmp.*"))
+
+
+def test_report_rejects_contract_metadata_mismatch(tmp_path: Path):
+    with pytest.raises(ValueError, match="report contract does not match"):
+        write_evaluation_outputs(
+            tmp_path,
+            merged={"samples": [], "rows": [], "summary": {}},
+            report_metadata=_report_metadata(),
+            contract={"mode": "formal"},
+        )

@@ -30,6 +30,8 @@ KNOWN_LIBERO_SUITES = (
     "libero_goal",
     "libero_10",
 )
+FORMAL_SUITE_ORDER = tuple(sorted(KNOWN_LIBERO_SUITES))
+PINNED_FORMAL_MANIFEST_SHA256: str | None = None
 TRAINING_SOURCE_COMMIT = "2a2a90bcbf7b9f7c9262be9b44948618f2c68005"
 
 
@@ -76,6 +78,51 @@ def build_action_mask(
     if not bool(mask.any().item()):
         raise ValueError("no valid action elements")
     return mask
+
+
+def sample_has_padding(sample: dict[str, Any]) -> bool:
+    """Return whether any runtime action/image/proprio padding mask is set."""
+
+    for key in (
+        "action_is_pad",
+        "action_dim_is_pad",
+        "image_is_pad",
+        "proprio_is_pad",
+        "proprio_dim_is_pad",
+    ):
+        value = sample.get(key)
+        if value is not None and bool(torch.as_tensor(value).bool().any().item()):
+            return True
+    return False
+
+
+def sample_data_fingerprint(sample: dict[str, Any]) -> str:
+    """Bind the selected normalized target, proprio, and all padding masks."""
+
+    digest = hashlib.sha256(b"fastwam-h3-action-sample-v1\0")
+    for key in (
+        "action",
+        "proprio",
+        "action_is_pad",
+        "action_dim_is_pad",
+        "image_is_pad",
+        "proprio_is_pad",
+        "proprio_dim_is_pad",
+    ):
+        value = sample.get(key)
+        digest.update(key.encode("utf-8"))
+        digest.update(b"\0")
+        if value is None:
+            digest.update(b"none\0")
+            continue
+        tensor = torch.as_tensor(value).detach().cpu().contiguous()
+        digest.update(str(tensor.dtype).encode("ascii"))
+        digest.update(b"\0")
+        digest.update(json.dumps(list(tensor.shape)).encode("ascii"))
+        digest.update(b"\0")
+        digest.update(tensor.view(torch.uint8).numpy().tobytes())
+        digest.update(b"\0")
+    return f"sha256:{digest.hexdigest()}"
 
 
 def _error_sums(
@@ -219,6 +266,7 @@ def compute_sample_statistics(
     ]
     range_mask = valid_mask & (pred_normalized.abs() > 1.0001)
     return {
+        "non_finite_count": 0,
         "normalized": _error_sums(
             pred_normalized,
             target_normalized,
@@ -377,6 +425,9 @@ def summarize_statistics(statistics: Sequence[dict[str, Any]]) -> dict[str, Any]
         for index in range(dimension_count)
     ]
     return {
+        "non_finite_count": sum(
+            int(value["non_finite_count"]) for value in statistics
+        ),
         "normalized": _summarize_errors(normalized),
         "raw": raw,
         "direction": direction,
@@ -646,12 +697,22 @@ def select_formal_samples(
                     or any(character not in "0123456789abcdef" for character in cache_key)
                 ):
                     raise ValueError("candidate condition_cache_key is invalid")
+                payload_sha256 = _validate_sha256(
+                    row.get("condition_cache_payload_sha256"),
+                    field="candidate condition_cache_payload_sha256",
+                )
+                sample_fingerprint = _validate_sha256(
+                    row.get("sample_fingerprint"),
+                    field="candidate sample_fingerprint",
+                )
                 selected.append(
                     {
                         "dataset_index": int(row["dataset_index"]),
                         "suite": suite,
                         "task": task,
                         "condition_cache_key": cache_key,
+                        "condition_cache_payload_sha256": payload_sha256,
+                        "sample_fingerprint": sample_fingerprint,
                         "selection_digest": _selection_digest(row),
                         "flow_seed": flow_seed_for_position(
                             suite_id,
@@ -669,6 +730,38 @@ def sha256_file(path: str | Path) -> str:
     with path.open("rb") as handle:
         while chunk := handle.read(8 * 1024 * 1024):
             digest.update(chunk)
+    return f"sha256:{digest.hexdigest()}"
+
+
+def cache_inventory_fingerprint(cache_dir: str | Path) -> str:
+    """Fingerprint the current cache directory inventory without reading payloads."""
+
+    cache_dir = Path(cache_dir).expanduser().resolve()
+    if not cache_dir.is_dir():
+        raise FileNotFoundError(f"cache inventory directory not found: {cache_dir}")
+    records = []
+    with os.scandir(cache_dir) as iterator:
+        for entry in iterator:
+            stat = entry.stat(follow_symlinks=False)
+            if entry.is_file(follow_symlinks=False):
+                kind = "file"
+            elif entry.is_symlink():
+                kind = f"symlink:{os.readlink(entry.path)}"
+            elif entry.is_dir(follow_symlinks=False):
+                kind = "directory"
+            else:
+                kind = "other"
+            records.append(
+                (entry.name, kind, int(stat.st_size), int(stat.st_mtime_ns))
+            )
+    digest = hashlib.sha256(b"fastwam-h3-cache-inventory-v1\0")
+    for record in sorted(records):
+        digest.update(
+            json.dumps(record, separators=(",", ":"), ensure_ascii=False).encode(
+                "utf-8"
+            )
+        )
+        digest.update(b"\0")
     return f"sha256:{digest.hexdigest()}"
 
 
@@ -706,6 +799,7 @@ def load_sample_manifest(
     *,
     expected_dataset_stats_sha256: str,
     expected_condition_manifest_fingerprint: str,
+    expected_dataset_fingerprint: str,
     expected_sample_count: int,
 ) -> tuple[dict[str, Any], str]:
     """Load and strictly validate an H3 action-evaluation manifest."""
@@ -733,10 +827,16 @@ def load_sample_manifest(
         payload.get("condition_manifest_fingerprint"),
         field="condition_manifest_fingerprint",
     )
+    dataset_fingerprint = _validate_sha256(
+        payload.get("dataset_fingerprint"),
+        field="dataset_fingerprint",
+    )
     if stats_sha != expected_dataset_stats_sha256:
         raise ValueError("sample manifest dataset stats identity does not match")
     if condition_fingerprint != expected_condition_manifest_fingerprint:
         raise ValueError("sample manifest condition manifest identity does not match")
+    if dataset_fingerprint != expected_dataset_fingerprint:
+        raise ValueError("sample manifest dataset identity does not match")
     samples = payload.get("samples")
     if not isinstance(samples, list) or len(samples) != int(expected_sample_count):
         raise ValueError(
@@ -771,6 +871,14 @@ def load_sample_manifest(
             raise ValueError(
                 f"sample manifest row {position} condition_cache_key is invalid"
             )
+        _validate_sha256(
+            row.get("condition_cache_payload_sha256"),
+            field=f"sample manifest row {position} condition_cache_payload_sha256",
+        )
+        _validate_sha256(
+            row.get("sample_fingerprint"),
+            field=f"sample manifest row {position} sample_fingerprint",
+        )
         if (
             not isinstance(flow_seed, int)
             or isinstance(flow_seed, bool)
@@ -798,21 +906,51 @@ def validate_formal_checkpoint_payload(payload: dict[str, Any]) -> None:
         )
 
 
-def _formal_audit_passed(audit: dict[str, Any] | None) -> bool:
+def _formal_audit_passed(
+    audit: dict[str, Any] | None,
+    *,
+    condition_cache_dir: Path | None,
+    condition_manifest_fingerprint: str | None,
+    condition_inventory_fingerprint: str | None,
+) -> bool:
     if not isinstance(audit, dict):
         return False
+    if (
+        condition_cache_dir is None
+        or condition_manifest_fingerprint is None
+        or condition_inventory_fingerprint is None
+    ):
+        return False
+    try:
+        audited_cache_dir = Path(str(audit.get("cache_dir"))).expanduser().resolve()
+    except (TypeError, ValueError):
+        return False
+    manifest = audit.get("manifest")
     return (
-        audit.get("formal_cache_gate_passed") is True
+        audit.get("schema_version") == 3
+        and audit.get("passed") is True
+        and audit.get("formal_cache_gate_passed") is True
+        and audit.get("formal_gate_passed") is True
         and audit.get("complete_file_audit") is True
         and audit.get("complete_reference_audit") is True
+        and audit.get("dataset_reference_audit_enabled") is True
+        and audit.get("strict_getter_used") is True
         and audit.get("dataset_length") == 277713
         and audit.get("expected_sample_count") == 277713
+        and audit.get("audited_sample_count") == 277713
         and audit.get("replacement_count") == 0
         and audit.get("strict_lower_fetch_error_count") == 0
+        and audit.get("orphan_cache_file_count") == 0
         and audit.get("file_errors") == []
         and audit.get("reference_errors") == []
         and audit.get("missing_referenced_files") == []
         and audit.get("foreign_cache_files") == []
+        and audited_cache_dir == Path(condition_cache_dir).expanduser().resolve()
+        and isinstance(manifest, dict)
+        and manifest.get("manifest_fingerprint")
+        == condition_manifest_fingerprint
+        and audit.get("cache_inventory_fingerprint")
+        == condition_inventory_fingerprint
     )
 
 
@@ -823,6 +961,9 @@ def validate_eval_mode(
     sample_count: int,
     git_dirty: bool,
     condition_audit: dict[str, Any] | None,
+    condition_cache_dir: Path | None = None,
+    condition_manifest_fingerprint: str | None = None,
+    condition_inventory_fingerprint: str | None = None,
 ) -> tuple[bool, list[str]]:
     """Validate smoke/formal mode and return initialization status/blockers."""
 
@@ -850,7 +991,12 @@ def validate_eval_mode(
         raise ValueError("formal evaluation requires exactly 400 samples")
     if bool(git_dirty):
         raise ValueError("formal evaluation requires a clean Git worktree")
-    if not _formal_audit_passed(condition_audit):
+    if not _formal_audit_passed(
+        condition_audit,
+        condition_cache_dir=condition_cache_dir,
+        condition_manifest_fingerprint=condition_manifest_fingerprint,
+        condition_inventory_fingerprint=condition_inventory_fingerprint,
+    ):
         raise ValueError("formal evaluation requires a full schema-5 cache audit")
     return False, []
 
@@ -858,6 +1004,8 @@ def validate_eval_mode(
 def checkpoint_metadata(
     path: str | Path,
     payload: dict[str, Any],
+    *,
+    file_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Describe the exact checkpoint bytes and Scheme-A identity."""
 
@@ -865,7 +1013,7 @@ def checkpoint_metadata(
     return {
         "path": str(path),
         "size_bytes": int(path.stat().st_size),
-        "sha256": sha256_file(path),
+        "sha256": sha256_file(path) if file_sha256 is None else file_sha256,
         "schema_version": payload.get("schema_version"),
         "backbone": payload.get("backbone"),
         "step": payload.get("step"),
@@ -919,6 +1067,53 @@ def suite_name_from_dataset_dir(path: str | Path) -> str:
     return names[directory_name]
 
 
+def build_dataset_identity(
+    dataset_names: Sequence[str],
+    dataset_lengths: Sequence[int],
+) -> dict[str, Any]:
+    """Fingerprint LIBERO metadata and concatenated lengths without path coupling."""
+
+    if len(dataset_names) != len(dataset_lengths) or not dataset_names:
+        raise ValueError("dataset names and lengths must be non-empty and aligned")
+    metadata_names = (
+        "info.json",
+        "tasks.jsonl",
+        "episodes.jsonl",
+        "episodes_stats.jsonl",
+    )
+    datasets = []
+    stable_records = []
+    for name, length in zip(dataset_names, dataset_lengths, strict=True):
+        if not isinstance(length, int) or isinstance(length, bool) or length <= 0:
+            raise ValueError("dataset lengths must be positive integers")
+        directory = Path(name).expanduser().resolve()
+        suite = suite_name_from_dataset_dir(directory)
+        metadata = {}
+        for metadata_name in metadata_names:
+            path = directory / "meta" / metadata_name
+            if not path.is_file():
+                raise FileNotFoundError(f"LIBERO metadata file not found: {path}")
+            metadata[f"meta/{metadata_name}"] = sha256_file(path)
+        stable = {
+            "suite": suite,
+            "directory_name": directory.name,
+            "length": length,
+            "metadata_sha256": metadata,
+        }
+        stable_records.append(stable)
+        datasets.append({"path": str(directory), **stable})
+    encoded = json.dumps(
+        stable_records,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return {
+        "fingerprint": f"sha256:{hashlib.sha256(encoded).hexdigest()}",
+        "datasets": datasets,
+    }
+
+
 def locate_dataset_index(
     dataset_index: int,
     *,
@@ -947,30 +1142,102 @@ def locate_dataset_index(
 
 
 def validate_formal_manifest_layout(rows: Sequence[dict[str, Any]]) -> None:
-    """Require the v1 4-suite x 10-task x 10-sample formal layout."""
+    """Require the ordered v1 4-suite x 10-task x 10-sample protocol."""
 
     if len(rows) != 400:
         raise ValueError(f"formal manifest must contain 400 rows, got {len(rows)}")
-    suites = {row.get("suite") for row in rows}
-    if suites != set(KNOWN_LIBERO_SUITES):
-        raise ValueError("formal manifest must contain all four LIBERO suites")
     indices = [row.get("dataset_index") for row in rows]
     if len(indices) != len(set(indices)):
         raise ValueError("formal manifest dataset indices must be unique")
-    for suite in KNOWN_LIBERO_SUITES:
-        suite_rows = [row for row in rows if row.get("suite") == suite]
-        tasks = {row.get("task") for row in suite_rows}
-        if len(tasks) != 10 or any(
-            sum(row.get("task") == task for row in suite_rows) != 10
-            for task in tasks
+
+    position = 0
+    for suite_id, suite in enumerate(FORMAL_SUITE_ORDER):
+        suite_rows = list(rows[position : position + 100])
+        if len(suite_rows) != 100 or any(
+            row.get("suite") != suite for row in suite_rows
         ):
             raise ValueError(
-                f"formal manifest suite {suite} must have 10 tasks x 10 samples"
+                "formal manifest protocol requires contiguous suites in stable order"
             )
+        tasks = sorted({row.get("task") for row in suite_rows})
+        if len(tasks) != 10 or any(
+            not isinstance(task, str) or not task for task in tasks
+        ):
+            raise ValueError(
+                "formal manifest protocol requires 10 named tasks per suite"
+            )
+        for task_id, task in enumerate(tasks):
+            task_rows = suite_rows[task_id * 10 : (task_id + 1) * 10]
+            if any(row.get("task") != task for row in task_rows):
+                raise ValueError(
+                    "formal manifest protocol requires contiguous tasks in stable order"
+                )
+            observed_digests = []
+            for sample_id, row in enumerate(task_rows):
+                expected_digest = _selection_digest(row)
+                if row.get("selection_digest") != expected_digest:
+                    raise ValueError(
+                        "formal manifest protocol selection digest does not match"
+                    )
+                expected_seed = flow_seed_for_position(
+                    suite_id,
+                    task_id,
+                    sample_id,
+                )
+                if row.get("flow_seed") != expected_seed:
+                    raise ValueError(
+                        "formal manifest protocol flow seed does not match position"
+                    )
+                observed_digests.append(expected_digest)
+            if observed_digests != sorted(observed_digests):
+                raise ValueError(
+                    "formal manifest protocol requires digest-sorted task samples"
+                )
+        position += 100
+
+
+def validate_formal_manifest_protocol(
+    rows: Sequence[dict[str, Any]],
+    *,
+    manifest_sha256: str,
+    pinned_manifest_sha256: str | None,
+) -> None:
+    """Require the exact code-pinned formal manifest and its v1 layout."""
+
+    manifest_sha256 = _validate_sha256(
+        manifest_sha256,
+        field="formal manifest sha256",
+    )
+    if pinned_manifest_sha256 is None:
+        raise ValueError(
+            "formal manifest is not pinned in evaluator code; generate, review, "
+            "commit, and pin the 400-row manifest first"
+        )
+    pinned_manifest_sha256 = _validate_sha256(
+        pinned_manifest_sha256,
+        field="pinned formal manifest sha256",
+    )
+    if manifest_sha256 != pinned_manifest_sha256:
+        raise ValueError("formal evaluation requires the committed formal manifest")
+    validate_formal_manifest_layout(rows)
+
+
+def ensure_fresh_output_directory(path: str | Path) -> Path:
+    """Create an output directory and reject any pre-existing contents."""
+
+    path = Path(path).expanduser().resolve()
+    path.mkdir(parents=True, exist_ok=True)
+    existing = sorted(entry.name for entry in path.iterdir())
+    if existing:
+        raise FileExistsError(
+            f"output directory is not empty: {path}; existing={existing[:10]}"
+        )
+    return path
 
 
 def _summary_scalars(summary: dict[str, Any]) -> dict[str, float | int | None]:
     return {
+        "non_finite_count": summary["non_finite_count"],
         "action_mae_normalized": summary["normalized"]["mae"],
         "action_mse_normalized": summary["normalized"]["mse"],
         "action_rmse_normalized": summary["normalized"]["rmse"],
@@ -1012,9 +1279,14 @@ def _macro_task_scalars(
     task_summaries: Sequence[dict[str, Any]],
 ) -> dict[str, float | int | None]:
     scalars = [_summary_scalars(summary) for summary in task_summaries]
-    result: dict[str, float | int | None] = {"task_count": len(scalars)}
+    result: dict[str, float | int | None] = {
+        "task_count": len(scalars),
+        "non_finite_count": sum(
+            int(value["non_finite_count"]) for value in scalars
+        ),
+    }
     for key in scalars[0]:
-        if key.endswith("_support"):
+        if key == "non_finite_count" or key.endswith("_support"):
             continue
         values = [value[key] for value in scalars if value[key] is not None]
         result[key] = (
@@ -1088,6 +1360,8 @@ def merge_worker_payloads(
             "task",
             "flow_seed",
             "condition_cache_key",
+            "condition_cache_payload_sha256",
+            "sample_fingerprint",
         ):
             if sample.get(field) != manifest_row.get(field):
                 raise ValueError(
@@ -1117,10 +1391,20 @@ def merge_worker_payloads(
         sample_summary = summarize_statistics([sample_statistics])
         row = {
             "dataset_index": dataset_index,
+            "requested_dataset_index": sample.get(
+                "requested_dataset_index", dataset_index
+            ),
+            "resolved_dataset_index": sample.get(
+                "resolved_dataset_index", dataset_index
+            ),
             "suite": sample["suite"],
             "task": sample["task"],
             "flow_seed": sample["flow_seed"],
             "condition_cache_key": sample["condition_cache_key"],
+            "condition_cache_payload_sha256": sample[
+                "condition_cache_payload_sha256"
+            ],
+            "sample_fingerprint": sample["sample_fingerprint"],
             **_summary_scalars(sample_summary),
         }
         for field in (
@@ -1155,6 +1439,7 @@ def merge_worker_payloads(
     }
     pooled = summarize_statistics(statistics)
     summary = {
+        "non_finite_count": pooled["non_finite_count"],
         "pooled_overall": pooled,
         "macro_task": _macro_task_scalars(list(task_summaries.values())),
         "by_suite": suite_summaries,
@@ -1211,6 +1496,8 @@ def write_evaluation_outputs(
     )
     if any(key not in report_metadata for key in required_metadata):
         raise ValueError("report metadata is incomplete")
+    if report_metadata["contract"] != contract:
+        raise ValueError("report contract does not match EVAL_CONTRACT")
     report = {
         "schema_version": 1,
         "evaluation": "h3-offline-action-chunk-v1",

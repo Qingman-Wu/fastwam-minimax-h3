@@ -1,6 +1,6 @@
 # FastWAM-H3 离线 Action Chunk 预测评测设计
 
-> 状态：代码与单卡 GPU initialization smoke 已验证；双卡一致性和 formal 评测尚待验证。
+> 状态：代码、强 provenance 门禁与两次单卡 GPU initialization smoke 已验证；双卡一致性和 formal 评测尚待验证。
 >
 > 日期：2026-08-28
 >
@@ -156,11 +156,13 @@ Smoke 模式只要求选中样本的 8 个 schema-5 payload 能严格加载，�
 
 Formal 模式额外要求：
 
-- schema-5 全量 audit 报告为通过。
-- audit 的 reference count 等于该数据版本预期的 `277713`。
-- 没有 missing、unreferenced、duplicate 或 payload error。
+- schema-5 全量 audit 报告必须是 schema 3，并明确记录完整 file/reference audit、dataset reference audit 和 strict getter 都已启用。
+- audit 的 dataset length、expected count 和 audited count 都等于 `277713`。
+- replacement/fetch/orphan/missing/foreign/file/reference error 必须全部为零。
+- audit 中的绝对 cache 路径、schema-5 manifest fingerprint 与当前输入一致。
+- audit 后重新计算的 cache inventory fingerprint 必须与当前目录一致。该 inventory 绑定文件名、类型、size 和 `mtime_ns`；payload 的严格读取由全量 audit 本身负责。
 - sample manifest 中每个样本都能通过精确首帧和指令命中 cache。
-- manifest fingerprint、refiner fingerprint 和 audit SHA256 写入最终报告。
+- cache manifest、cache inventory、audit 文件 SHA256 写入运行契约和最终报告。
 
 当前 8 条小 cache 只能产生 smoke 报告，不能标记为 formal。
 
@@ -175,6 +177,9 @@ Formal 模式额外要求：
 - instruction
 - action/image/proprio padding mask
 - condition cache 文件名和 payload SHA256
+- normalized target action、proprio 与全部 padding mask 的 sample fingerprint
+
+manifest 顶层还保存四套 LIBERO 数据的 identity fingerprint。identity 绑定每套数据的稳定目录名、拼接长度以及 `info.json`、`tasks.jsonl`、`episodes.jsonl`、`episodes_stats.jsonl` 的 SHA256，不绑定服务器绝对路径。
 
 如果 production padding remap 导致 resolved index 与 requested index 不同，报告必须显式记录。任何随机异常替换都禁止发生。
 
@@ -210,19 +215,22 @@ Formal 模式额外要求：
   "selection_protocol": "fastwam-h3-action-eval-v1",
   "dataset_stats_sha256": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
   "condition_manifest_fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "dataset_fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
   "samples": [
     {
       "dataset_index": 0,
       "suite": "libero_spatial",
       "task": "put the black bowl on the plate",
       "condition_cache_key": "0000000000000000000000000000000000000000000000000000000000000000",
+      "condition_cache_payload_sha256": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "sample_fingerprint": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
       "flow_seed": 3600
     }
   ]
 }
 ```
 
-上面的 `dataset_index=0` 和文本值只是 JSON 字段形状示例，不是正式清单内容。正式清单由确定性选择器一次生成、写入仓库并提交；后续 checkpoint 共用同一份文件。
+上面的 `dataset_index=0` 和文本值只是 JSON 字段形状示例，不是正式清单内容。正式清单由确定性选择器一次生成、审查并提交；其整个文件 SHA256 还必须写入 evaluator 的 `PINNED_FORMAL_MANIFEST_SHA256`。在该常量仍为 `None` 时，代码会主动拒绝所有 formal 运行，避免任意 400 行清单被误标为正式结果。
 
 ### 7.3 flow seed
 
@@ -489,8 +497,18 @@ evaluation=h3-offline-action-chunk-v1
 mode=initialization-smoke
 training_source_commit=2a2a90bcbf7b9f7c9262be9b44948618f2c68005
 sample_manifest_sha256=<sha256>
+dataset_fingerprint=<sha256>
 dataset_stats_sha256=<sha256>
 condition_manifest_fingerprint=<fingerprint>
+condition_inventory_fingerprint=<fingerprint>
+condition_audit_sha256=<sha256-or-None>
+evaluator_commit=<commit>
+evaluator_dirty=<true-or-false>
+evaluator_sha256=<sha256>
+evaluated_weights_kind=<action-initialization-or-scheme-a-checkpoint>
+evaluated_weights_sha256=<sha256>
+evaluated_weights_size_bytes=<bytes>
+base_h3_fingerprint=<fingerprint>
 num_samples=8
 num_video_frames=5
 action_horizon=32
@@ -512,8 +530,9 @@ Formal contract 对应的 `num_samples` 固定为 `400`。
 一行对应一个 sample，至少包含：
 
 - mode、checkpoint step
-- dataset index、suite、task、flow seed
-- condition cache key
+- requested/resolved dataset index、suite、task、flow seed
+- condition cache key、payload SHA256、sample fingerprint
+- non-finite count（必须为 0）
 - normalized MAE/MSE/RMSE
 - raw overall/translation/rotation/gripper MAE/MSE/RMSE
 - direction accuracy 及 support
@@ -529,7 +548,9 @@ CSV 不嵌入完整动作数组。
 每个 rank 的 `.pt` 保存：
 
 - dataset indices
+- requested/resolved dataset indices
 - flow seeds
+- suite、task、condition cache key/payload SHA256、sample fingerprint
 - predicted normalized actions `[N,32,7]`
 - target normalized actions `[N,32,7]`
 - action masks
@@ -557,6 +578,7 @@ CSV 不嵌入完整动作数组。
   "condition_cache": {},
   "runtime": {},
   "summary": {
+    "non_finite_count": 0,
     "pooled_overall": {},
     "macro_task": {},
     "by_suite": {},
@@ -697,7 +719,7 @@ export REPO_DIR="$H3_ROOT/FastWAM-H3-action-eval"
 export PYTHON_BIN="$H3_ROOT/.venv-fastwam/bin/python"
 export CONDITION_CACHE="$H3_ROOT/h3_action_eval_cache/condition_schema5"
 export DATASET_STATS="$REPO_DIR/runs/dataset_stats.json"
-export SAMPLE_MANIFEST="$H3_ROOT/h3_action_eval_artifacts/manifests/smoke_schema5_8.json"
+export SAMPLE_MANIFEST="$H3_ROOT/h3_action_eval_artifacts/manifests/smoke_schema5_8_bound_20260829.json"
 export LIBERO_ROOT="$H3_ROOT/FastWAM/data/libero_mujoco3.3.2"
 
 export PYTHONPATH="$H3_ROOT/.deps-h3-test:$H3_ROOT/.deps-transformers-4.57.6:$H3_ROOT/.venv-fastwam/lib/python3.11/site-packages:$REPO_DIR/src:$REPO_DIR"
@@ -717,13 +739,13 @@ cd "$REPO_DIR"
   "+action_eval_manifest.output_path=$SAMPLE_MANIFEST"
 ```
 
-生成器会把 dataset stats SHA256、condition manifest fingerprint、每条 cache key 和 flow seed 写进清单。任一 cache miss 或 padding 都直接失败，不换随机样本。
+生成器会写入 dataset stats SHA256、四套 LIBERO metadata/length identity、condition manifest fingerprint，以及每条 cache key、cache payload SHA256、target/proprio/padding fingerprint 和 flow seed。任一 cache miss 或 padding 都直接失败，不换随机样本。
 
 ### 18.2 跑一张卡 initialization smoke
 
 ```bash
 export H3_ROOT="$HOME/HDD_POOL/wuqingman"
-export SAMPLE_MANIFEST="$H3_ROOT/h3_action_eval_artifacts/manifests/smoke_schema5_8.json"
+export SAMPLE_MANIFEST="$H3_ROOT/h3_action_eval_artifacts/manifests/smoke_schema5_8_bound_20260829.json"
 export CONDITION_CACHE="$H3_ROOT/h3_action_eval_cache/condition_schema5"
 export DATASET_STATS="$H3_ROOT/FastWAM-H3-action-eval/runs/dataset_stats.json"
 export MODE=initialization-smoke
@@ -775,11 +797,11 @@ export GPU_IDS=0,1,2,3,4,5,6,7
 bash "$H3_ROOT/FastWAM-H3-action-eval/scripts/eval_h3_action_prediction_libero.sh"
 ```
 
-当前服务器尚缺合法的已训练 Scheme-A checkpoint、全量 cache audit 和 formal manifest，因此现在不能产生可信的 `formal=true` 报告。
+当前服务器尚缺合法的已训练 Scheme-A checkpoint、全量 cache audit 和已审查/提交/在代码中 pin SHA256 的 formal manifest，因此现在不能产生 `formal=true` 报告。代码中的 pinned SHA 当前故意为 `None`，即使临时提供任意 400 行文件也会被拒绝。
 
 ### 18.5 输出解释
 
-`report.json` 给出 pooled、macro-task、per-suite、per-task、per-horizon 和 per-dimension 指标；主比较字段是 `summary.macro_task.action_mae_normalized`。`rows.csv` 是逐样本诊断，`predictions_rankXX.pt` 保存可重算指标的张量。
+`report.json` 给出 pooled、macro-task、per-suite、per-task、per-horizon 和 per-dimension 指标；主比较字段是 `summary.macro_task.action_mae_normalized`，`summary.non_finite_count` 必须为 0。`rows.csv` 是逐样本诊断，`predictions_rankXX.pt` 保存可重算指标的张量。输出目录必须是新目录或空目录，已有文件时 evaluator 拒绝运行，防止 shard/report 混写。
 
 这些数值是离线 action chunk 误差，不是 LIBERO 仿真成功率。
 
@@ -787,14 +809,16 @@ bash "$H3_ROOT/FastWAM-H3-action-eval/scripts/eval_h3_action_prediction_libero.s
 
 在当前只暴露一张 `NVIDIA A800 80GB PCIe` 的 Pod 上完成：
 
-- 最终 CPU/契约回归：`231 passed, 1 warning`。warning 是已有的 `pynvml` 弃用提示。
-- smoke manifest：`$H3_ROOT/h3_action_eval_artifacts/manifests/smoke_schema5_8.json`。
-- manifest SHA256：`sha256:406e067f7ec71455c235088fac1c96b78e23b4e393db9b7770129d281fe4e436`。
+- 最终项目测试：`256 passed, 1 warning`。warning 是已有的 `pynvml` 弃用提示。直接从仓库根运行 pytest 还会收集 vendored RoboTwin 测试，并因本环境没有与 H3 评测无关的 `sapien/gpt_agent` 在 collection 阶段失败；权威命令是 `pytest tests -q`。
+- 强绑定 smoke manifest：`$H3_ROOT/h3_action_eval_artifacts/manifests/smoke_schema5_8_bound_20260829.json`。
+- manifest SHA256：`sha256:a3ae14e33bf726702a25665aa57e181984462bb9d1fc5f8d42b1717bf50c0353`。
+- dataset fingerprint：`sha256:68df21906ce91cc22412aa4a30426b2cdfe1119609b49f01dfd1f1aee19e7925`。
 - stats SHA256：`sha256:120b3ca576927ed7df367be29dee1c11323c86335c186a0fbef07189f665a7de`。
 - condition fingerprint：`sha256:0813fe0db41983a36dc4d3de1cebbca230f704acc1687c9615c6e94ec3f15bbb`。
-- 修复后单卡运行 A：`$H3_ROOT/h3_action_eval_artifacts/action_prediction/initialization/seeded_a_20260829`。
-- 修复后单卡运行 B：`$H3_ROOT/h3_action_eval_artifacts/action_prediction/initialization/seeded_b_20260829`。
-- A/B 的 indices、flow seeds、normalized/raw prediction、target、mask、cache key、summary 和 contract 精确相同；`max_prediction_abs_diff=0.0`。
+- 强绑定单卡运行 A：`$H3_ROOT/h3_action_eval_artifacts/action_prediction/initialization/bound_a_20260829_1022`。
+- 强绑定单卡运行 B：`$H3_ROOT/h3_action_eval_artifacts/action_prediction/initialization/bound_b_20260829_1028`。
+- A/B 的 requested/resolved indices、flow seeds、normalized/raw prediction、target、mask、cache key、cache payload SHA 和 sample fingerprint 精确相同；`max_prediction_abs_diff=0.0`。
+- A/B 的 contract fingerprint 不相同是预期行为：两轮之间 evaluator 增加了顶层 `non_finite_count`，契约中的 evaluator SHA256 正确捕获了该代码变化。
 - 每次输出 8 行 CSV 和 `[8,32,7]` prediction/target/mask shard，所有数值有限。
 - 报告正确写为 `formal=false`，blockers 是 `initialization_only`、`partial_condition_cache`、`smoke_sample_manifest`。
 
