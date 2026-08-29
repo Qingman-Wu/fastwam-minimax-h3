@@ -408,6 +408,36 @@ class H3AdaLNProjection(nn.Module):
         return tuple(value.index_select(0, video_indices) for value in values)
 
 
+class H3SingleModalityAdaLNProjection(nn.Module):
+    """One-modality sidecar with stock H3's six-branch ordering."""
+
+    def __init__(self, hidden_size: int, time_embed_dim: int) -> None:
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.linear = nn.Linear(time_embed_dim, hidden_size * 6, bias=True)
+
+    def forward(self, time_embedding: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        activated = F.silu(time_embedding).to(self.linear.weight.dtype)
+        values = self.linear(activated).view(
+            time_embedding.shape[0], 6, self.hidden_size
+        )
+        return values.unbind(dim=1)
+
+    def select(
+        self,
+        time_embedding: torch.Tensor,
+        inverse_indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        values = self(time_embedding)
+        flat_indices = inverse_indices.reshape(-1).to(dtype=torch.long)
+        return tuple(
+            value.index_select(0, flat_indices).view(
+                *inverse_indices.shape, self.hidden_size
+            )
+            for value in values
+        )
+
+
 class H3VideoBlock(nn.Module):
     def __init__(
         self,
@@ -427,6 +457,12 @@ class H3VideoBlock(nn.Module):
         )
         self.mlp = H3MLP(hidden_size, ffn_hidden_size)
         self.adaln_proj = H3AdaLNProjection(hidden_size, time_embed_dim)
+        self.action_adaln_proj = H3SingleModalityAdaLNProjection(
+            hidden_size, time_embed_dim
+        )
+        nn.init.zeros_(self.action_adaln_proj.linear.weight)
+        nn.init.zeros_(self.action_adaln_proj.linear.bias)
+
     def pre_attention(
         self,
         x: torch.Tensor,
@@ -447,6 +483,52 @@ class H3VideoBlock(nn.Module):
             if combined_indices.shape != x.shape[:2]:
                 raise ValueError("combined_indices must match H3 [B,S] rows")
             modulation = self.adaln_proj.select(time_embedding, combined_indices)
+        shift_msa, scale_msa, *_ = modulation
+        hidden = self.norm1(x)
+        hidden = hidden * (1 + scale_msa) + shift_msa
+        q, k, v = self.attn.project_qkv(hidden, rope_freqs)
+        return q, k, v, modulation
+
+    def pre_attention_single_stream(
+        self,
+        x: torch.Tensor,
+        time_embedding: torch.Tensor,
+        rope_freqs: torch.Tensor,
+        *,
+        h3_combined_indices: torch.Tensor,
+        action_inverse_indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, tuple[torch.Tensor, ...]]:
+        if x.ndim != 3:
+            raise ValueError("single-stream hidden state must be [B,S,H]")
+        batch_size = x.shape[0]
+        h3_length = h3_combined_indices.shape[1]
+        action_length = action_inverse_indices.shape[1]
+        if h3_combined_indices.shape[0] != batch_size:
+            raise ValueError("h3_combined_indices must be [B,P]")
+        if action_inverse_indices.shape[0] != batch_size:
+            raise ValueError("action_inverse_indices must be [B,A]")
+        if x.shape[1] != h3_length + 1 + action_length:
+            raise ValueError("single-stream hidden length must be P+1+A")
+
+        stock = self.adaln_proj.select(
+            time_embedding, h3_combined_indices
+        )
+        action = self.action_adaln_proj.select(
+            time_embedding, action_inverse_indices
+        )
+        neutral_zero = x.new_zeros((batch_size, 1, x.shape[-1]))
+        neutral_one = x.new_ones((batch_size, 1, x.shape[-1]))
+        modulation = tuple(
+            torch.cat(
+                (
+                    stock[index],
+                    neutral_one if index in (2, 5) else neutral_zero,
+                    action[index],
+                ),
+                dim=1,
+            )
+            for index in range(6)
+        )
         shift_msa, scale_msa, *_ = modulation
         hidden = self.norm1(x)
         hidden = hidden * (1 + scale_msa) + shift_msa
@@ -528,10 +610,16 @@ class MiniMaxH3VideoBackbone(nn.Module):
         qk_norm_eps: float = 1e-5,
         final_norm_eps: float = 1e-5,
         video_attention_mask_mode: str = "bidirectional",
+        state_dim: int = 8,
+        action_dim: int = 7,
+        action_horizon: int = 32,
+        action_token_rope: bool = True,
+        use_gradient_checkpointing: bool = True,
         **_: Any,
     ) -> None:
         super().__init__()
         self.hidden_size = int(hidden_size)
+        self.ffn_hidden_size = int(ffn_hidden_size)
         self.num_layers = int(num_layers)
         self.num_attention_heads = int(num_attention_heads)
         self.num_heads = self.num_attention_heads
@@ -539,6 +627,18 @@ class MiniMaxH3VideoBackbone(nn.Module):
         self.attn_head_dim = self.attention_head_dim
         self.latents_dim = int(latents_dim)
         self.text_dim = int(text_dim)
+        self.timestep_input_dim = int(timestep_input_dim)
+        self.time_embed_hidden_size = int(time_embed_hidden_size)
+        self.time_embed_dim = int(time_embed_dim)
+        self.rope_inv_freq_len = int(rope_inv_freq_len)
+        self.norm_eps = float(norm_eps)
+        self.qk_norm_eps = float(qk_norm_eps)
+        self.final_norm_eps = float(final_norm_eps)
+        self.state_dim = int(state_dim)
+        self.action_dim = int(action_dim)
+        self.action_horizon = int(action_horizon)
+        self.action_token_rope = bool(action_token_rope)
+        self.use_gradient_checkpointing = bool(use_gradient_checkpointing)
         self.patch_size = tuple(int(v) for v in patch_size)
         self.video_attention_mask_mode = str(video_attention_mask_mode)
         patch_dim = self.latents_dim * math.prod(self.patch_size)
@@ -579,6 +679,107 @@ class MiniMaxH3VideoBackbone(nn.Module):
             self.patch_size,
             final_norm_eps,
         )
+        self.state_encoder = nn.Sequential(
+            nn.Linear(self.state_dim, self.hidden_size),
+            nn.SiLU(),
+            nn.Linear(self.hidden_size, self.hidden_size),
+        )
+        self.action_in_proj = nn.Linear(self.action_dim, self.hidden_size)
+        self.action_out_norm = H3RMSNorm(self.hidden_size, norm_eps)
+        self.action_out_head = nn.Linear(self.hidden_size, self.action_dim)
+
+    def project_state(self, state_tokens: torch.Tensor) -> torch.Tensor:
+        if state_tokens.ndim != 2 or state_tokens.shape[1] != self.state_dim:
+            raise ValueError(
+                f"state_tokens must be [B,{self.state_dim}], got "
+                f"{tuple(state_tokens.shape)}"
+            )
+        first_linear = self.state_encoder[0]
+        hidden = self.state_encoder(
+            state_tokens.to(
+                device=first_linear.weight.device,
+                dtype=first_linear.weight.dtype,
+            )
+        )
+        return hidden.unsqueeze(1)
+
+    def project_action(self, action_tokens: torch.Tensor) -> torch.Tensor:
+        expected = (self.action_horizon, self.action_dim)
+        if action_tokens.ndim != 3 or action_tokens.shape[1:] != expected:
+            raise ValueError(
+                "action_tokens must match action_horizon/action_dim "
+                f"[B,{self.action_horizon},{self.action_dim}], got "
+                f"{tuple(action_tokens.shape)}"
+            )
+        return self.action_in_proj(
+            action_tokens.to(
+                device=self.action_in_proj.weight.device,
+                dtype=self.action_in_proj.weight.dtype,
+            )
+        )
+
+    def predict_action(self, action_hidden: torch.Tensor) -> torch.Tensor:
+        expected = (self.action_horizon, self.hidden_size)
+        if action_hidden.ndim != 3 or action_hidden.shape[1:] != expected:
+            raise ValueError(
+                f"action_hidden must be [B,{self.action_horizon},"
+                f"{self.hidden_size}], got {tuple(action_hidden.shape)}"
+            )
+        normalized = self.action_out_norm(action_hidden)
+        return self.action_out_head(
+            normalized.to(self.action_out_head.weight.dtype)
+        )
+
+    def scheme_b_trainable_modules(self) -> list[nn.Module]:
+        return [
+            self.state_encoder,
+            self.action_in_proj,
+            self.action_out_norm,
+            self.action_out_head,
+            *(block.action_adaln_proj for block in self.blocks),
+        ]
+
+    def scheme_b_named_parameters(self) -> dict[str, nn.Parameter]:
+        parameter_ids = {
+            id(parameter)
+            for module in self.scheme_b_trainable_modules()
+            for parameter in module.parameters()
+        }
+        return {
+            name: parameter
+            for name, parameter in self.named_parameters()
+            if id(parameter) in parameter_ids
+        }
+
+    def materialize_scheme_b_parameters(
+        self,
+        *,
+        device: str | torch.device,
+        dtype: torch.dtype,
+    ) -> None:
+        top_level_modules = (
+            self.state_encoder,
+            self.action_in_proj,
+            self.action_out_norm,
+            self.action_out_head,
+        )
+        for module in top_level_modules:
+            if any(parameter.is_meta for parameter in module.parameters()):
+                module.to_empty(device=device)
+            module.to(dtype=dtype)
+        for module in self.state_encoder.modules():
+            if isinstance(module, nn.Linear):
+                module.reset_parameters()
+        self.action_in_proj.reset_parameters()
+        nn.init.ones_(self.action_out_norm.weight)
+        self.action_out_head.reset_parameters()
+        for block in self.blocks:
+            sidecar = block.action_adaln_proj
+            if any(parameter.is_meta for parameter in sidecar.parameters()):
+                sidecar.to_empty(device=device)
+            sidecar.to(dtype=dtype)
+            nn.init.zeros_(sidecar.linear.weight)
+            nn.init.zeros_(sidecar.linear.bias)
 
     def inject_attention_lora(
         self, *, rank: int, alpha: float, dropout: float = 0.0
