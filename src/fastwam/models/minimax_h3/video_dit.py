@@ -14,12 +14,15 @@ import torch.nn.functional as F
 import torch.utils.checkpoint
 from safetensors import safe_open
 
-from .mixed_attention import AsymmetricAttentionMasks, run_asymmetric_joint_block
 from .packed_sequence import (
     action_mm_position_ids,
     build_batch_cu_seqlens,
     build_h3_packed_sample,
     state_mm_position_ids,
+)
+from .segmented_attention import (
+    SegmentedAttentionLayout,
+    segmented_h3_state_action_attention,
 )
 
 
@@ -861,7 +864,6 @@ class MiniMaxH3VideoBackbone(nn.Module):
     def forward_joint(
         self,
         *,
-        action_expert: nn.Module,
         qwen_embeddings: torch.Tensor,
         qwen_tags: torch.Tensor,
         qwen_valid: torch.Tensor,
@@ -877,11 +879,10 @@ class MiniMaxH3VideoBackbone(nn.Module):
         action_fps: float,
         video_timestep_scale: float = 1000.0,
         action_timestep_scale: float = 1000.0,
-        detach_h3_for_action: bool = False,
         return_debug: bool = False,
         debug_block_indices: Sequence[int] | None = None,
     ) -> dict[str, Any]:
-        """Run all aligned H3/Action layers for Scheme A."""
+        """Run Video, State, and Action through one native H3 stream."""
 
         if qwen_embeddings.ndim != 3 or qwen_embeddings.shape[-1] not in (
             self.text_dim,
@@ -921,7 +922,7 @@ class MiniMaxH3VideoBackbone(nn.Module):
         keyframe_patches, keyframe_meta = self.patchify(clean_keyframe_latents)
         video_patches, video_meta = self.patchify(noisy_video_latents)
         if keyframe_meta["ft"] != 1:
-            raise ValueError("Scheme A requires exactly one keyframe latent slice")
+            raise ValueError("Scheme B requires exactly one keyframe latent slice")
         if (keyframe_meta["fh"], keyframe_meta["fw"]) != (
             video_meta["fh"],
             video_meta["fw"],
@@ -1033,60 +1034,78 @@ class MiniMaxH3VideoBackbone(nn.Module):
             action_position_parts.append(
                 torch.cat((state_position, action_positions), dim=0)
             )
-        h3_rope_freqs = torch.stack(
-            [self.rope(position_ids) for position_ids in h3_position_ids], dim=0
+        state_hidden = self.project_state(state_tokens)
+        action_hidden = self.project_action(noisy_action_tokens)
+        if action_valid.shape != (batch_size, self.action_horizon):
+            raise ValueError(
+                f"action_valid must be [B,{self.action_horizon}], got "
+                f"{tuple(action_valid.shape)}"
+            )
+        action_valid = action_valid.to(device=h3_hidden.device, dtype=torch.bool)
+        hidden = torch.cat((h3_hidden, state_hidden, action_hidden), dim=1)
+
+        action_stream_position_ids = torch.stack(action_position_parts, dim=0)
+        state_position_ids = action_stream_position_ids[:, :1]
+        action_position_ids = action_stream_position_ids[:, 1:]
+        full_position_ids = torch.cat(
+            (h3_position_ids, state_position_ids, action_position_ids), dim=1
         )
+        rope_freqs = torch.stack(
+            [self.rope(position_ids) for position_ids in full_position_ids], dim=0
+        )
+        action_start = h3_length + 1
+        if not self.action_token_rope:
+            rope_freqs = rope_freqs.clone()
+            rope_freqs[:, action_start:] = 0
 
         if video_timestep.shape != (batch_size,):
             raise ValueError(f"video_timestep must be [{batch_size}]")
-        if float(video_timestep_scale) <= 0:
-            raise ValueError("video_timestep_scale must be positive")
-        target_progress = (
-            1.0 - video_timestep.float() / float(video_timestep_scale)
-        ).clamp(0.0, 1.0)
-        token_progress = target_progress[:, None].expand(-1, h3_length).clone()
-        token_progress[:, max_text_length : max_text_length + keyframe_rows] = (
-            torch.maximum(
-                target_progress,
-                torch.full_like(target_progress, float(keyframe_condition_strength)),
-            )[:, None]
-        )
-        unique_progress, inverse_indices = torch.unique(
-            token_progress.reshape(-1), sorted=True, return_inverse=True
-        )
-        inverse_indices = inverse_indices.view(batch_size, h3_length)
-        h3_time_embedding = self.time_embedder(
-            unique_progress, h3_hidden.dtype
-        )
-        h3_combined_indices = inverse_indices * 3 + h3_tags
-
         if action_timestep.shape != (batch_size,):
             raise ValueError(f"action_timestep must be [{batch_size}]")
+        if float(video_timestep_scale) <= 0:
+            raise ValueError("video_timestep_scale must be positive")
         if float(action_timestep_scale) <= 0:
             raise ValueError("action_timestep_scale must be positive")
-        action_progress = (
+        h3_progress_video = (
+            1.0 - video_timestep.float() / float(video_timestep_scale)
+        ).clamp(0.0, 1.0)
+        h3_progress_action = (
             1.0 - action_timestep.float() / float(action_timestep_scale)
         ).clamp(0.0, 1.0)
-
-        action_state = action_expert.pre_dit(
-            noisy_action_tokens,
-            state_tokens,
-            action_progress,
-            position_ids=torch.stack(action_position_parts, dim=0),
-        )
-        action_stream_valid = torch.cat(
-            (
-                torch.ones(
-                    (batch_size, 1), dtype=torch.bool, device=h3_hidden.device
-                ),
-                action_valid.to(device=h3_hidden.device, dtype=torch.bool),
+        h3_progress_keyframe = torch.maximum(
+            h3_progress_video,
+            torch.full_like(
+                h3_progress_video, float(keyframe_condition_strength)
             ),
-            dim=1,
         )
-        masks = AsymmetricAttentionMasks(
+        h3_token_progress = h3_progress_video[:, None].expand(
+            -1, h3_length
+        ).clone()
+        h3_token_progress[
+            :, max_text_length : max_text_length + keyframe_rows
+        ] = h3_progress_keyframe[:, None]
+        action_token_progress = h3_progress_action[:, None].expand(
+            -1, self.action_horizon
+        )
+        progress_rows = torch.cat(
+            (h3_token_progress, action_token_progress), dim=1
+        )
+        unique_progress, full_inverse_indices = torch.unique(
+            progress_rows.reshape(-1), sorted=True, return_inverse=True
+        )
+        full_inverse_indices = full_inverse_indices.view(
+            batch_size, h3_length + self.action_horizon
+        )
+        h3_inverse_indices = full_inverse_indices[:, :h3_length]
+        action_inverse_indices = full_inverse_indices[:, h3_length:]
+        time_embedding = self.time_embedder(unique_progress, hidden.dtype)
+        h3_combined_indices = h3_inverse_indices * 3 + h3_tags
+
+        layout = SegmentedAttentionLayout(
+            h3_length=h3_length,
+            action_length=self.action_horizon,
             h3_valid=h3_valid,
-            h3_condition=h3_condition,
-            action_valid=action_stream_valid,
+            action_valid=action_valid,
         )
         debug_indices = set(int(index) for index in (debug_block_indices or ()))
         invalid_debug_indices = debug_indices - set(range(len(self.blocks)))
@@ -1095,57 +1114,66 @@ class MiniMaxH3VideoBackbone(nn.Module):
                 f"Invalid H3 debug block indices: {sorted(invalid_debug_indices)}"
             )
         debug_h3_hidden: dict[int, torch.Tensor] = {}
+        action_gate_means: list[torch.Tensor] = []
+        action_gate_maxima: list[torch.Tensor] = []
+        scheme_b_training = any(
+            module.training for module in self.scheme_b_trainable_modules()
+        )
 
-        action_hidden = action_state.tokens
-        for block_index, (h3_block, action_block) in enumerate(
-            zip(self.blocks, action_expert.blocks)
-        ):
+        for block_index, block in enumerate(self.blocks):
             def layer_forward(
-                current_h3: torch.Tensor,
-                current_action: torch.Tensor,
-                _h3_block=h3_block,
-                _action_block=action_block,
-            ) -> tuple[torch.Tensor, torch.Tensor]:
-                return run_asymmetric_joint_block(
-                    h3_block=_h3_block,
-                    action_block=_action_block,
-                    h3_hidden=current_h3,
-                    action_hidden=current_action,
-                    h3_time_embedding=h3_time_embedding,
+                current_hidden: torch.Tensor,
+                _block=block,
+            ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                q, k, v, modulation = _block.pre_attention_single_stream(
+                    current_hidden,
+                    time_embedding,
+                    rope_freqs,
                     h3_combined_indices=h3_combined_indices,
-                    action_time_embedding=action_state.time_embedding,
-                    h3_rope_freqs=h3_rope_freqs,
-                    action_rope_freqs=action_state.rope_freqs,
-                    action_target_mask=action_state.action_mask,
-                    masks=masks,
-                    detach_h3_for_action=detach_h3_for_action,
+                    action_inverse_indices=action_inverse_indices,
                 )
+                attended = segmented_h3_state_action_attention(
+                    q, k, v, layout
+                )
+                updated = _block.post_attention(
+                    current_hidden, attended, modulation
+                )
+                action_gates = torch.cat(
+                    (
+                        modulation[2][:, action_start:],
+                        modulation[5][:, action_start:],
+                    ),
+                    dim=1,
+                ).abs()
+                return updated, action_gates.mean(), action_gates.max()
 
             if (
-                action_expert.use_gradient_checkpointing
-                and action_expert.training
+                self.use_gradient_checkpointing
+                and scheme_b_training
                 and torch.is_grad_enabled()
             ):
-                h3_hidden, action_hidden = torch.utils.checkpoint.checkpoint(
+                hidden, gate_mean, gate_max = torch.utils.checkpoint.checkpoint(
                     layer_forward,
-                    h3_hidden,
-                    action_hidden,
+                    hidden,
                     use_reentrant=False,
                 )
             else:
-                h3_hidden, action_hidden = layer_forward(
-                    h3_hidden, action_hidden
-                )
+                hidden, gate_mean, gate_max = layer_forward(hidden)
+            action_gate_means.append(gate_mean)
+            action_gate_maxima.append(gate_max)
             if return_debug and block_index in debug_indices:
                 debug_h3_hidden[block_index] = (
-                    h3_hidden.detach().float().cpu().clone()
+                    hidden[:, :h3_length].detach().float().cpu().clone()
                 )
 
+        h3_hidden = hidden[:, :h3_length]
+        state_final_hidden = hidden[:, h3_length:action_start]
+        action_hidden = hidden[:, action_start:]
         video_logits = self.final_layer(
-            h3_hidden, h3_time_embedding, inverse_indices
+            h3_hidden, time_embedding, h3_inverse_indices
         )[:, max_text_length + keyframe_rows :]
         video_prediction = -self.unpatchify(video_logits, video_meta)
-        action_prediction = action_expert.post_dit(action_hidden)
+        action_prediction = self.predict_action(action_hidden)
         output: dict[str, Any] = {
             "video_prediction": video_prediction,
             "action_prediction": action_prediction,
@@ -1158,7 +1186,30 @@ class MiniMaxH3VideoBackbone(nn.Module):
                 "h3_valid": h3_valid,
                 "h3_condition": h3_condition,
                 "refiner_cu_seqlens": refiner_cu,
-                "action_progress": action_progress,
+                "layout": {
+                    "h3": h3_length,
+                    "state": 1,
+                    "action": self.action_horizon,
+                },
+                "h3_progress_video": h3_progress_video,
+                "h3_progress_keyframe": h3_progress_keyframe,
+                "h3_progress_action": h3_progress_action,
+                "action_progress": h3_progress_action,
+                "state_final_hidden": state_final_hidden.detach().clone(),
+                "state_mm_position_ids": state_position_ids,
+                "current_video_mm_position_ids": state_position_ids.clone(),
+                "action_mm_position_ids": action_position_ids,
+                "state_rope_freqs": rope_freqs[:, h3_length:action_start],
+                "action_rope_freqs": rope_freqs[:, action_start:],
+                "unique_h3_progress": unique_progress,
+                "action_gate_abs_mean_by_layer": torch.stack(action_gate_means)
+                if action_gate_means
+                else hidden.new_zeros((0,)),
+                "action_gate_abs_max_by_layer": torch.stack(
+                    action_gate_maxima
+                )
+                if action_gate_maxima
+                else hidden.new_zeros((0,)),
                 "h3_hidden_by_block": debug_h3_hidden,
             }
         return output
