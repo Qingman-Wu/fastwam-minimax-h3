@@ -155,6 +155,7 @@ def test_h3_loader_preserves_checkpoint_parameter_dtypes(tmp_path):
         "rope_inv_freq_len": 1,
     }
     source = MiniMaxH3VideoBackbone(**config)
+    scheme_b_keys = set(source.scheme_b_named_parameters())
     fp32_prefixes = (
         "video_patch_proj.",
         "time_embedder.",
@@ -167,6 +168,7 @@ def test_h3_loader_preserves_checkpoint_parameter_dtypes(tmp_path):
             else torch.bfloat16
         ).contiguous()
         for name, tensor in source.state_dict().items()
+        if name not in scheme_b_keys
     }
     shard_name = "model-00001-of-00001.safetensors"
     save_file(state, str(tmp_path / shard_name))
@@ -176,7 +178,12 @@ def test_h3_loader_preserves_checkpoint_parameter_dtypes(tmp_path):
     )
 
     loaded = load_h3_video_backbone(
-        tmp_path, device="cpu", dtype=torch.bfloat16
+        tmp_path,
+        device="cpu",
+        dtype=torch.bfloat16,
+        state_dim=8,
+        action_dim=7,
+        action_horizon=32,
     )
     refiner = load_h3_condition_refiner(
         tmp_path, device="cpu", dtype=torch.bfloat16

@@ -4,10 +4,11 @@ load_text_encoder: true
 # For live inference, place Qwen on a different >=64GB GPU from the H3 Video
 # Expert. Scheme-A training overrides load_text_encoder=false and uses cache.
 text_encoder_device: null
-proprio_dim: ${data.train.processor.proprio_output_dim}
-mot_checkpoint_mixed_attn: true
-action_dit_pretrained_path: checkpoints/H3ActionDiT_video_interp_1024hdim.pt
-skip_dit_load_from_pretrain: false
+state_dim: ${data.train.processor.proprio_output_dim}
+action_dim: ${data.train.processor.action_output_dim}
+action_horizon: 32
+action_token_rope: true
+use_gradient_checkpointing: true
 keyframe_condition_strength: 0.999
 video_fps: 24.0
 # Optional assertion for a task's equivalent Action MM-RoPE clock. When null,
@@ -17,10 +18,6 @@ freeze_video_expert: true
 h3_lora_rank: 32
 h3_lora_alpha: 32.0
 h3_lora_dropout: 0.0
-# Match original FastWAM optimization: Action reads H3 K/V and its loss can
-# update the H3 attention LoRA. The 33B H3 base weights remain frozen.
-stop_action_gradient_to_h3: false
-
 # Full MiniMax H3 FL2VA video expert. These values are checked against
 # FL2VA/transformer/config.json at load time.
 video_dit_config:
@@ -41,26 +38,6 @@ video_dit_config:
   final_norm_eps: 1.0e-05
   video_attention_mask_mode: "bidirectional"
 
-# Independent width-reduced Action Expert. Its input is exactly one current-state
-# condition token followed by noisy action target tokens.
-# Layer count and attention geometry stay identical to the video expert so
-# their Q/K/V tensors can participate in the same MoT attention operation.
-action_dit_config:
-  action_dim: ${data.train.processor.action_output_dim}
-  state_dim: ${data.train.processor.proprio_output_dim}
-  hidden_size: 1024
-  ffn_hidden_size: 4096
-  num_layers: 50
-  num_attention_heads: 56
-  attention_head_dim: 128
-  timestep_input_dim: 256
-  time_embed_hidden_size: 1024
-  time_embed_dim: 1024
-  rope_inv_freq_len: 16
-  norm_eps: 1.0e-05
-  qk_norm_eps: 1.0e-05
-  use_gradient_checkpointing: ${model.mot_checkpoint_mixed_attn}
-
 # H3's released scheduler uses a substantially larger video shift than Wan.
 video_scheduler:
   train_shift: 12.0
@@ -73,6 +50,6 @@ action_scheduler:
   num_train_timesteps: 1000
 
 loss:
-  # Scheme A predicts and supervises every full-video latent, including z0.
+  # Scheme B preserves the full-video target and loss contract, including z0.
   lambda_video: 1.0
   lambda_action: 1.0

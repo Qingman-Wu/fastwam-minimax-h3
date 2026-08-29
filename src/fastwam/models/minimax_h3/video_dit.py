@@ -1324,11 +1324,28 @@ def load_h3_video_backbone(
     device: str | torch.device,
     dtype: torch.dtype = torch.bfloat16,
     video_attention_mask_mode: str = "bidirectional",
+    state_dim: int,
+    action_dim: int,
+    action_horizon: int = 32,
+    action_token_rope: bool = True,
+    use_gradient_checkpointing: bool = True,
+    lora_rank: int = 0,
+    lora_alpha: float = 32.0,
+    lora_dropout: float = 0.0,
 ) -> MiniMaxH3VideoBackbone:
-    """Load only H3 parameters required by the visual FastWAM backbone."""
+    """Strict-load official H3, then materialize only Scheme-B parameters."""
     transformer_dir = Path(transformer_dir)
     config = json.loads((transformer_dir / "config.json").read_text())
     config["video_attention_mask_mode"] = video_attention_mask_mode
+    config.update(
+        {
+            "state_dim": int(state_dim),
+            "action_dim": int(action_dim),
+            "action_horizon": int(action_horizon),
+            "action_token_rope": bool(action_token_rope),
+            "use_gradient_checkpointing": bool(use_gradient_checkpointing),
+        }
+    )
 
     previous_dtype = torch.get_default_dtype()
     try:
@@ -1337,19 +1354,18 @@ def load_h3_video_backbone(
             model = MiniMaxH3VideoBackbone(**config)
     finally:
         torch.set_default_dtype(previous_dtype)
-    # Materialize on host first. Allocating an empty 65GB GPU model and then
-    # replacing every parameter with CPU-backed checkpoint tensors causes
-    # severe allocator fragmentation on H20.
-    model.to_empty(device="cpu")
-
-    target_keys = set(model.state_dict())
+    model_state = model.state_dict()
+    scheme_b_new_keys = set(model.scheme_b_named_parameters())
+    required_official_keys = set(model_state) - scheme_b_new_keys
     index = json.loads(
         (transformer_dir / "model.safetensors.index.json").read_text()
     )["weight_map"]
     jobs: dict[str, list[str]] = defaultdict(list)
-    for key in target_keys:
+    for key in required_official_keys:
         if key not in index:
-            raise KeyError(f"H3 checkpoint is missing required key {key!r}.")
+            raise KeyError(
+                f"H3 checkpoint is missing required official key {key!r}."
+            )
         jobs[index[key]].append(key)
 
     loaded: set[str] = set()
@@ -1359,15 +1375,43 @@ def load_h3_video_backbone(
             # projections in fp32. Preserve every stored dtype instead of
             # flattening the entire visual expert to the requested AMP dtype.
             shard = {key: handle.get_tensor(key) for key in keys}
+        for key, tensor in shard.items():
+            expected_shape = tuple(model_state[key].shape)
+            if tuple(tensor.shape) != expected_shape:
+                raise ValueError(
+                    f"Official H3 tensor {key!r} has shape "
+                    f"{tuple(tensor.shape)}, expected {expected_shape}"
+                )
         incompatible = model.load_state_dict(shard, strict=False, assign=True)
         unexpected = set(incompatible.unexpected_keys)
         if unexpected:
             raise RuntimeError(f"Unexpected H3 keys while loading {shard_name}: {unexpected}")
         loaded.update(shard)
         del shard
-    missing = target_keys - loaded
+    missing = required_official_keys - loaded
     if missing:
-        raise RuntimeError(f"Did not load all H3 visual parameters: {sorted(missing)[:10]}")
+        raise RuntimeError(
+            "Did not load all required official H3 parameters: "
+            f"{sorted(missing)[:10]}"
+        )
+
+    model.materialize_scheme_b_parameters(device="cpu", dtype=dtype)
+    meta_parameters = [
+        name for name, parameter in model.named_parameters() if parameter.is_meta
+    ]
+    meta_buffers = [
+        name for name, buffer in model.named_buffers() if buffer.is_meta
+    ]
+    if meta_parameters or meta_buffers:
+        raise RuntimeError(
+            "H3 selective materialization left meta tensors: "
+            f"parameters={meta_parameters[:10]}, buffers={meta_buffers[:10]}"
+        )
+    model.inject_attention_lora(
+        rank=lora_rank,
+        alpha=lora_alpha,
+        dropout=lora_dropout,
+    )
     return model.to(device=device).eval()
 
 

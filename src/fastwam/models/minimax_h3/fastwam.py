@@ -137,9 +137,11 @@ class FastWAMH3(nn.Module):
         *,
         model_path: str | Path,
         video_dit_config: dict[str, Any],
-        action_dit_config: dict[str, Any],
-        action_dit_pretrained_path: str | Path | None,
-        skip_dit_load_from_pretrain: bool,
+        state_dim: int,
+        action_dim: int,
+        action_horizon: int,
+        action_token_rope: bool,
+        use_gradient_checkpointing: bool,
         load_text_encoder: bool,
         load_vae: bool,
         text_encoder_device: str | torch.device,
@@ -160,7 +162,6 @@ class FastWAMH3(nn.Module):
         h3_lora_rank: int = 0,
         h3_lora_alpha: float = 32.0,
         h3_lora_dropout: float = 0.0,
-        stop_action_gradient_to_h3: bool = False,
     ) -> "FastWAMH3":
         model_path = Path(model_path)
         video_expert = load_h3_video_backbone(
@@ -170,18 +171,14 @@ class FastWAMH3(nn.Module):
             video_attention_mask_mode=video_dit_config.get(
                 "video_attention_mask_mode", "bidirectional"
             ),
-        )
-        video_expert.inject_attention_lora(
-            rank=h3_lora_rank,
-            alpha=h3_lora_alpha,
-            dropout=h3_lora_dropout,
-        )
-        action_expert = H3ActionDiT.from_pretrained(
-            action_dit_config=action_dit_config,
-            pretrained_path=action_dit_pretrained_path,
-            skip_load=skip_dit_load_from_pretrain,
-            device=device,
-            dtype=torch_dtype,
+            state_dim=state_dim,
+            action_dim=action_dim,
+            action_horizon=action_horizon,
+            action_token_rope=action_token_rope,
+            use_gradient_checkpointing=use_gradient_checkpointing,
+            lora_rank=h3_lora_rank,
+            lora_alpha=h3_lora_alpha,
+            lora_dropout=h3_lora_dropout,
         )
         vae = (
             MiniMaxH3VAEAdapter(
@@ -199,7 +196,6 @@ class FastWAMH3(nn.Module):
         )
         return cls(
             video_expert=video_expert,
-            action_expert=action_expert,
             vae=vae,
             text_conditioner=text_conditioner,
             device=device,
@@ -219,7 +215,6 @@ class FastWAMH3(nn.Module):
             h3_lora_rank=h3_lora_rank,
             h3_lora_alpha=h3_lora_alpha,
             h3_lora_dropout=h3_lora_dropout,
-            stop_action_gradient_to_h3=stop_action_gradient_to_h3,
             base_h3_fingerprint=_h3_checkpoint_fingerprint(model_path),
         )
 
