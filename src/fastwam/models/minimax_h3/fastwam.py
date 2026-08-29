@@ -470,7 +470,7 @@ class FastWAMH3(nn.Module):
             raise ValueError("video and action batch sizes must match")
         image_is_pad = sample.get("image_is_pad")
         if image_is_pad is not None and image_is_pad.to(torch.bool).any():
-            raise ValueError("Scheme A does not train video loss on padded frames")
+            raise ValueError("Scheme B does not train video loss on padded frames")
 
         first_frame = video[:, :, 0]
         qwen_embeddings, qwen_tags, qwen_valid = self._prepare_text_condition(
@@ -1038,14 +1038,20 @@ class FastWAMH3(nn.Module):
         )
         return {"action": output["action"]}
 
-    def _action_expert_checkpoint_config(self) -> dict[str, int]:
+    def _scheme_b_checkpoint_config(self) -> dict[str, Any]:
         return {
-            "action_dim": int(self.action_expert.action_dim),
-            "state_dim": int(self.action_expert.state_dim),
-            "hidden_size": int(self.action_expert.hidden_size),
-            "num_layers": int(self.action_expert.num_layers),
-            "num_heads": int(self.action_expert.num_heads),
-            "attention_head_dim": int(self.action_expert.attn_head_dim),
+            "hidden_size": int(self.video_expert.hidden_size),
+            "time_embed_dim": int(self.video_expert.time_embed_dim),
+            "num_layers": int(self.video_expert.num_layers),
+            "state_dim": int(self.video_expert.state_dim),
+            "action_dim": int(self.video_expert.action_dim),
+            "action_horizon": int(self.video_expert.action_horizon),
+            "action_token_rope": bool(self.video_expert.action_token_rope),
+            "state_position_mode": "current_frame",
+            "attention_layout": "h3_state_action_segmented",
+            "action_scheduler_shift": float(self.train_action_scheduler.shift),
+            "video_scheduler_shift": float(self.train_video_scheduler.shift),
+            "action_adaln_mode": "full_width_zero_init",
         }
 
     def _h3_lora_checkpoint_config(self) -> dict[str, Any]:
@@ -1055,46 +1061,84 @@ class FastWAMH3(nn.Module):
             "alpha": self.h3_lora_alpha,
             "dropout": self.h3_lora_dropout,
             "targets": list(branches),
-            "base_h3_fingerprint": self.base_h3_fingerprint,
         }
+
+    @staticmethod
+    def _validate_checkpoint_tensors(
+        *,
+        label: str,
+        payload: Any,
+        expected: dict[str, torch.Tensor],
+    ) -> dict[str, torch.Tensor]:
+        if not isinstance(payload, dict):
+            raise ValueError(f"Checkpoint {label} must be a tensor dictionary")
+        actual_keys = set(payload)
+        expected_keys = set(expected)
+        if actual_keys != expected_keys:
+            missing = sorted(expected_keys - actual_keys)
+            unexpected = sorted(actual_keys - expected_keys)
+            raise ValueError(
+                f"Checkpoint {label} keys do not match: "
+                f"missing={missing[:10]}, unexpected={unexpected[:10]}"
+            )
+        validated: dict[str, torch.Tensor] = {}
+        for name, target in expected.items():
+            tensor = payload[name]
+            if not isinstance(tensor, torch.Tensor):
+                raise ValueError(f"Checkpoint {label} tensor {name!r} is not a tensor")
+            if tuple(tensor.shape) != tuple(target.shape):
+                raise ValueError(
+                    f"Checkpoint {label} tensor {name!r} has shape "
+                    f"{tuple(tensor.shape)}, expected {tuple(target.shape)}"
+                )
+            if tensor.is_floating_point() or tensor.is_complex():
+                if not torch.isfinite(tensor).all():
+                    raise ValueError(
+                        f"Checkpoint {label} tensor {name!r} must be finite"
+                    )
+            validated[name] = tensor
+        return validated
 
     def save_checkpoint(self, path: str | Path, optimizer=None, step=None):
         branches = self._named_h3_lora_branches()
         if self.h3_lora_rank > 0 and not branches:
             raise RuntimeError("Configured H3 LoRA branches are missing")
         payload = {
-            "schema_version": 3,
-            "action_expert": {
-                "config": self._action_expert_checkpoint_config(),
-                "state_dict": self.action_expert.state_dict(),
+            "schema_version": 4,
+            "backbone": "MiniMax-H3-FL2VA-Scheme-B-v1",
+            "scheme_b_config": self._scheme_b_checkpoint_config(),
+            "scheme_b_new_modules": {
+                name: parameter.detach().cpu()
+                for name, parameter in self.video_expert.scheme_b_named_parameters().items()
             },
-            "step": step,
-            "backbone": "MiniMax-H3-FL2VA-Scheme-A",
             "h3_lora_config": self._h3_lora_checkpoint_config(),
             "h3_lora": {
                 name: branch.state_dict() for name, branch in branches.items()
             },
+            "base_h3_fingerprint": self.base_h3_fingerprint,
+            "step": step,
         }
-        if not self.freeze_video_expert:
-            payload["video_expert"] = self.video_expert.state_dict()
         if optimizer is not None:
             payload["optimizer"] = optimizer.state_dict()
         torch.save(payload, path)
 
     def load_checkpoint(self, path: str | Path, optimizer=None):
         payload = torch.load(path, map_location="cpu", weights_only=False)
-        if payload.get("schema_version") != 3:
+        if not isinstance(payload, dict) or payload.get("schema_version") != 4:
             raise ValueError(
-                "Checkpoint is not a FastWAM-H3 Scheme A schema-3 checkpoint"
+                "Checkpoint is not a FastWAM-H3 Scheme B schema-4 checkpoint"
             )
-        action_payload = payload.get("action_expert")
-        if not isinstance(action_payload, dict):
-            raise ValueError("Checkpoint is missing the Action Expert payload")
-        expected_action_config = self._action_expert_checkpoint_config()
-        if action_payload.get("config") != expected_action_config:
+        if payload.get("backbone") != "MiniMax-H3-FL2VA-Scheme-B-v1":
             raise ValueError(
-                "Checkpoint Action Expert config does not match the model: "
-                f"{action_payload.get('config')} != {expected_action_config}"
+                "Checkpoint backbone is not MiniMax-H3-FL2VA-Scheme-B-v1"
+            )
+        if payload.get("base_h3_fingerprint") != self.base_h3_fingerprint:
+            raise ValueError("Checkpoint base H3 fingerprint does not match the model")
+        expected_scheme_b_config = self._scheme_b_checkpoint_config()
+        if payload.get("scheme_b_config") != expected_scheme_b_config:
+            raise ValueError(
+                "Checkpoint Scheme-B config does not match the model: "
+                f"{payload.get('scheme_b_config')} != {expected_scheme_b_config}"
             )
         expected_lora_config = self._h3_lora_checkpoint_config()
         if payload.get("h3_lora_config") != expected_lora_config:
@@ -1108,13 +1152,35 @@ class FastWAMH3(nn.Module):
             raise ValueError(
                 "Checkpoint H3 LoRA module names do not match the model"
             )
-        self.action_expert.load_state_dict(
-            action_payload["state_dict"], strict=True
+        scheme_b_parameters = self.video_expert.scheme_b_named_parameters()
+        validated_scheme_b = self._validate_checkpoint_tensors(
+            label="Scheme-B new modules",
+            payload=payload.get("scheme_b_new_modules"),
+            expected=scheme_b_parameters,
         )
+        validated_lora: dict[str, dict[str, torch.Tensor]] = {}
         for name, branch in branches.items():
-            branch.load_state_dict(lora_payload[name], strict=True)
-        if "video_expert" in payload:
-            self.video_expert.load_state_dict(payload["video_expert"], strict=True)
+            validated_lora[name] = self._validate_checkpoint_tensors(
+                label=f"LoRA {name}",
+                payload=lora_payload[name],
+                expected=branch.state_dict(),
+            )
+
+        with torch.no_grad():
+            for name, parameter in scheme_b_parameters.items():
+                parameter.copy_(
+                    validated_scheme_b[name].to(
+                        device=parameter.device, dtype=parameter.dtype
+                    )
+                )
+            for branch_name, branch in branches.items():
+                target_state = branch.state_dict()
+                for tensor_name, target in target_state.items():
+                    target.copy_(
+                        validated_lora[branch_name][tensor_name].to(
+                            device=target.device, dtype=target.dtype
+                        )
+                    )
         if optimizer is not None and "optimizer" in payload:
             optimizer.load_state_dict(payload["optimizer"])
         return payload

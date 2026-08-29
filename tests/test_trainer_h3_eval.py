@@ -101,10 +101,8 @@ def test_trainer_train_mode_initialization_allows_cache_only_h3():
     model.text_conditioner = None
     model.freeze_video_expert = False
     model.video_expert = nn.Linear(2, 2)
-    model.action_expert = nn.Linear(2, 2)
 
     Wan22Trainer._apply_dit_only_train_mode(model)
 
     assert model.video_expert.training
-    assert model.action_expert.training
     assert all(parameter.requires_grad for parameter in model.parameters())
