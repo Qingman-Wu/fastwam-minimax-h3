@@ -58,7 +58,6 @@ def _tiny_model(*, use_gradient_checkpointing: bool = False) -> FastWAMH3:
         action_train_shift=5.0,
         action_infer_shift=5.0,
         action_num_train_timesteps=1000,
-        freeze_video_expert=True,
         h3_lora_rank=2,
         h3_lora_alpha=2.0,
     )
@@ -137,7 +136,7 @@ def test_phase_one_zero_gate_cold_start_gradient_contract():
     _assert_frozen_h3_has_no_grad(model)
 
 
-def test_phase_two_gate_open_action_gradient_and_total_loss_contract():
+def test_phase_two_gate_open_action_gradient_and_video_loss_contract():
     model = _tiny_model()
     optimizer = torch.optim.SGD(
         [parameter for parameter in model.parameters() if parameter.requires_grad],
@@ -165,7 +164,7 @@ def test_phase_two_gate_open_action_gradient_and_total_loss_contract():
     _assert_frozen_h3_has_no_grad(model)
 
     optimizer.zero_grad(set_to_none=True)
-    total_loss, _, _ = model.training_loss(_sample(), **_loss_inputs())
-    total_loss.backward()
+    _, _, video_only = model.training_loss(_sample(), **_loss_inputs())
+    video_only["loss_video"].backward()
     assert modules_grad_norm(model._h3_lora_branches()) > 0
     _assert_frozen_h3_has_no_grad(model)

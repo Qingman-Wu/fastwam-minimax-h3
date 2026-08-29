@@ -2,7 +2,7 @@ _target_: fastwam.runtime.create_fastwam_h3
 model_path: /root/wuqingman/models/MiniMax-H3/FL2VA
 load_text_encoder: true
 # For live inference, place Qwen on a different >=64GB GPU from the H3 Video
-# Expert. Scheme-A training overrides load_text_encoder=false and uses cache.
+# Expert. Scheme-B training overrides load_text_encoder=false and uses cache.
 text_encoder_device: null
 state_dim: ${data.train.processor.proprio_output_dim}
 action_dim: ${data.train.processor.action_output_dim}
@@ -14,7 +14,6 @@ video_fps: 24.0
 # Optional assertion for a task's equivalent Action MM-RoPE clock. When null,
 # the runtime derives video_fps * action_horizon / (num_frames - 1).
 action_fps: null
-freeze_video_expert: true
 h3_lora_rank: 32
 h3_lora_alpha: 32.0
 h3_lora_dropout: 0.0

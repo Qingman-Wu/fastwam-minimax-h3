@@ -150,6 +150,27 @@ def test_state_uses_current_video_frame_position():
         debug["state_mm_position_ids"],
         debug["current_video_mm_position_ids"],
     )
+    assert torch.equal(
+        debug["current_video_mm_position_ids"][..., 0], torch.tensor([[2.0]])
+    )
+    assert torch.count_nonzero(debug["state_mm_position_ids"][..., 1:]) == 0
+
+
+def test_invalid_action_rows_are_zero_and_cannot_change_valid_outputs():
+    model = _tiny_backbone()
+    _open_action_gates(model)
+    inputs = _joint_inputs()
+    inputs["action_valid"] = torch.tensor([[True, True, True, False]])
+    baseline = model.forward_joint(**inputs)["action_prediction"]
+    changed = dict(inputs)
+    changed_action = inputs["noisy_action_tokens"].clone()
+    changed_action[:, 3] += 1_000
+    changed["noisy_action_tokens"] = changed_action
+    perturbed = model.forward_joint(**changed)["action_prediction"]
+
+    assert torch.equal(baseline[:, :3], perturbed[:, :3])
+    assert torch.count_nonzero(baseline[:, 3]) == 0
+    assert torch.count_nonzero(perturbed[:, 3]) == 0
 
 
 def test_h3_time_embedder_receives_clean_direction_progress():

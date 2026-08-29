@@ -46,7 +46,6 @@ def make_model(*, alpha=4.0, fingerprint="sha256:test-h3"):
         action_train_shift=5.0,
         action_infer_shift=5.0,
         action_num_train_timesteps=1000,
-        freeze_video_expert=True,
         h3_lora_rank=2,
         h3_lora_alpha=alpha,
         h3_lora_dropout=0.1,

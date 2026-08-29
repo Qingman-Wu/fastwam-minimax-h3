@@ -13,6 +13,19 @@ from typing import Any, Iterable
 import torch
 import torch.nn as nn
 
+from fastwam.datasets.h3_condition_cache import (
+    H3_CACHE_SCHEMA_VERSION,
+    H3_REFINED_CACHE_SCHEMA_VERSION,
+    H3_REFINED_CACHE_SUFFIX,
+    _load_cache_manifest,
+    load_h3_condition_cache_file,
+)
+from fastwam.datasets.h3_vae_cache import (
+    H3_VAE_CACHE_KEYS,
+    H3_VAE_CACHE_SCHEMA_VERSION,
+    _tensor_digest,
+    load_h3_vae_cache_manifest,
+)
 from fastwam.models.minimax_h3.fastwam import FastWAMH3
 from fastwam.models.minimax_h3.video_dit import (
     MiniMaxH3VideoBackbone,
@@ -167,7 +180,6 @@ def _tiny_model(device: torch.device) -> FastWAMH3:
         action_train_shift=5.0,
         action_infer_shift=5.0,
         action_num_train_timesteps=1000,
-        freeze_video_expert=True,
         h3_lora_rank=2,
         h3_lora_alpha=2.0,
     ).train()
@@ -297,17 +309,17 @@ def _run_tiny_gradient(device: torch.device) -> dict[str, Any]:
     )
 
     optimizer.zero_grad(set_to_none=True)
-    total_loss, _, _ = model.training_loss(sample, **loss_inputs)
-    total_loss.backward()
-    total_loss_parameters = _parameter_audit(model.video_expert)
+    _, _, video_loss_diagnostics = model.training_loss(sample, **loss_inputs)
+    video_loss_diagnostics["loss_video"].backward()
+    video_loss_parameters = _parameter_audit(model.video_expert)
     _require(
-        total_loss_parameters["attention_lora"]["grad_norm_fp32"] > 0.0,
-        "Total loss does not train LoRA",
+        video_loss_parameters["attention_lora"]["grad_norm_fp32"] > 0.0,
+        "Video loss does not train LoRA",
     )
     for phase_name, phase in (
         ("phase_one", phase_one),
         ("phase_two", phase_two),
-        ("total_loss", {"parameters": total_loss_parameters}),
+        ("video_loss", {"parameters": video_loss_parameters}),
     ):
         _require(
             phase["parameters"]["frozen_official_h3"]["grad_norm_fp32"] == 0.0,
@@ -320,7 +332,7 @@ def _run_tiny_gradient(device: torch.device) -> dict[str, Any]:
         "gradient_checkpointing": model.video_expert.use_gradient_checkpointing,
         "phase_one": phase_one,
         "phase_two": phase_two,
-        "total_loss": {"parameters": total_loss_parameters},
+        "video_loss": {"parameters": video_loss_parameters},
         "peak_memory": _cuda_memory(device),
         "status": "passed",
     }
@@ -337,11 +349,79 @@ def _cuda_memory(device: torch.device) -> dict[str, int] | None:
     }
 
 
-def _path_report(value: str | None) -> dict[str, Any] | None:
+def _vae_cache_report(value: str | None) -> dict[str, Any] | None:
     if value is None:
         return None
-    path = Path(value).expanduser().resolve()
-    return {"path": str(path), "exists": path.exists(), "is_dir": path.is_dir()}
+    cache_dir = Path(value).expanduser().resolve()
+    manifest = load_h3_vae_cache_manifest(cache_dir)
+    sample_paths = sorted(cache_dir.glob("*.h3-vae-v1.pt"))
+    if not sample_paths:
+        raise FileNotFoundError(f"No H3 VAE cache payloads in {cache_dir}")
+    sample_path = sample_paths[0]
+    payload = torch.load(sample_path, map_location="cpu", weights_only=True)
+    tensors = tuple(payload.get(key) for key in H3_VAE_CACHE_KEYS)
+    if (
+        payload.get("schema_version") != H3_VAE_CACHE_SCHEMA_VERSION
+        or payload.get("vae_fingerprint") != manifest["vae_fingerprint"]
+        or payload.get("processor_signature") != manifest["processor_signature"]
+        or not str(payload.get("video_content_sha256", "")).startswith("sha256:")
+        or any(not isinstance(tensor, torch.Tensor) for tensor in tensors)
+    ):
+        raise ValueError(f"Incompatible H3 VAE cache payload: {sample_path}")
+    keyframe, mean, logvar = tensors
+    if (
+        any(
+            tensor.dtype != torch.float32
+            or tensor.ndim != 4
+            or not torch.isfinite(tensor).all()
+            for tensor in tensors
+        )
+        or keyframe.shape[0] != 24
+        or keyframe.shape[1] != 1
+        or mean.shape[0] != 24
+        or mean.shape != logvar.shape
+        or keyframe.shape[-2:] != mean.shape[-2:]
+        or payload.get("payload_sha256") != _tensor_digest(*tensors)
+    ):
+        raise ValueError(f"Invalid H3 VAE cache tensors: {sample_path}")
+    return {
+        "status": "passed",
+        "path": str(cache_dir),
+        "schema_version": manifest["schema_version"],
+        "payload_count": len(sample_paths),
+        "sample_path": str(sample_path.resolve()),
+        "keyframe_shape": list(keyframe.shape),
+        "posterior_shape": list(mean.shape),
+        "dtype": str(mean.dtype),
+    }
+
+
+def _condition_cache_report(value: str | None) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    cache_dir = Path(value).expanduser().resolve()
+    manifest = _load_cache_manifest(cache_dir)
+    schema_version = manifest["schema_version"]
+    if schema_version == H3_REFINED_CACHE_SCHEMA_VERSION:
+        sample_paths = sorted(cache_dir.glob(f"*{H3_REFINED_CACHE_SUFFIX}"))
+    elif schema_version == H3_CACHE_SCHEMA_VERSION:
+        sample_paths = sorted(cache_dir.glob("*.h3-qwen-prenorm-layer50-v3.pt"))
+    else:
+        raise ValueError(f"Unsupported H3 condition cache schema: {schema_version}")
+    if not sample_paths:
+        raise FileNotFoundError(f"No H3 condition cache payloads in {cache_dir}")
+    sample_path = sample_paths[0]
+    payload = load_h3_condition_cache_file(sample_path, manifest=manifest)
+    embeddings = payload["prompt_embeds"]
+    return {
+        "status": "passed",
+        "path": str(cache_dir),
+        "schema_version": schema_version,
+        "payload_count": len(sample_paths),
+        "sample_path": str(sample_path.resolve()),
+        "embedding_shape": list(embeddings.shape),
+        "dtype": str(embeddings.dtype),
+    }
 
 
 def _full_forward_inputs(
@@ -413,11 +493,20 @@ def _run_full_load(args: argparse.Namespace, device: torch.device) -> dict[str, 
         "mode": "full-load",
         "model_path": str(model_path),
         "transformer_dir": str(transformer_dir),
-        "vae_cache": _path_report(args.vae_cache_dir),
-        "condition_cache": _path_report(args.condition_cache_dir),
-        "load": {"status": "started"},
+        "vae_cache": {"status": "pending"} if args.vae_cache_dir else None,
+        "condition_cache": (
+            {"status": "pending"} if args.condition_cache_dir else None
+        ),
+        "load": {"status": "pending"},
     }
     try:
+        if args.vae_cache_dir:
+            report["vae_cache"] = {"status": "started"}
+        report["vae_cache"] = _vae_cache_report(args.vae_cache_dir)
+        if args.condition_cache_dir:
+            report["condition_cache"] = {"status": "started"}
+        report["condition_cache"] = _condition_cache_report(args.condition_cache_dir)
+        report["load"] = {"status": "started"}
         backbone = load_h3_video_backbone(
             transformer_dir,
             device=device,
@@ -456,40 +545,39 @@ def _run_full_load(args: argparse.Namespace, device: torch.device) -> dict[str, 
         ):
             raise RuntimeError("Full load left meta tensors")
 
-        if args.attempt_forward:
-            report["forward"] = {"status": "started"}
-            if device.type == "cuda":
-                torch.cuda.reset_peak_memory_stats(device)
-            with torch.no_grad():
-                output = backbone.forward_joint(
-                    **_full_forward_inputs(
-                        backbone,
-                        device,
-                        text_length=args.text_length,
-                        latent_frames=args.latent_frames,
-                        latent_height=args.latent_height,
-                        latent_width=args.latent_width,
-                    )
+        report["forward"] = {"status": "started"}
+        if device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+        with torch.no_grad():
+            output = backbone.forward_joint(
+                **_full_forward_inputs(
+                    backbone,
+                    device,
+                    text_length=args.text_length,
+                    latent_frames=args.latent_frames,
+                    latent_height=args.latent_height,
+                    latent_width=args.latent_width,
                 )
-            report["forward"] = {
-                "status": "passed",
-                "video_prediction_shape": list(output["video_prediction"].shape),
-                "action_prediction_shape": list(output["action_prediction"].shape),
-                "action_gate_abs_mean": float(
-                    output["debug"]["action_gate_abs_mean"].float().cpu()
-                ),
-                "action_gate_abs_max": float(
-                    output["debug"]["action_gate_abs_max"].float().cpu()
-                ),
-                "sequence_geometry": {
-                    "text_length": args.text_length,
-                    "latent_frames": args.latent_frames,
-                    "latent_height": args.latent_height,
-                    "latent_width": args.latent_width,
-                    "action_horizon": backbone.action_horizon,
-                },
-                "memory": _cuda_memory(device),
-            }
+            )
+        report["forward"] = {
+            "status": "passed",
+            "video_prediction_shape": list(output["video_prediction"].shape),
+            "action_prediction_shape": list(output["action_prediction"].shape),
+            "action_gate_abs_mean": float(
+                output["debug"]["action_gate_abs_mean"].float().cpu()
+            ),
+            "action_gate_abs_max": float(
+                output["debug"]["action_gate_abs_max"].float().cpu()
+            ),
+            "sequence_geometry": {
+                "text_length": args.text_length,
+                "latent_frames": args.latent_frames,
+                "latent_height": args.latent_height,
+                "latent_width": args.latent_width,
+                "action_horizon": backbone.action_horizon,
+            },
+            "memory": _cuda_memory(device),
+        }
         report["status"] = "passed"
     except Exception as error:
         failure = {
@@ -499,11 +587,11 @@ def _run_full_load(args: argparse.Namespace, device: torch.device) -> dict[str, 
             "traceback": traceback.format_exc(),
             "memory": _cuda_memory(device),
         }
-        target = (
-            "forward"
-            if report.get("forward", {}).get("status") == "started"
-            else "load"
-        )
+        target = "load"
+        for candidate in ("forward", "load", "condition_cache", "vae_cache"):
+            if report.get(candidate, {}).get("status") == "started":
+                target = candidate
+                break
         report[target] = failure
         report["status"] = failure["status"]
     return report
@@ -532,13 +620,12 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--condition-cache-dir")
     parser.add_argument("--output-json", required=True)
     parser.add_argument("--device", default="cuda")
-    parser.add_argument("--state-dim", type=int, default=14)
-    parser.add_argument("--action-dim", type=int, default=14)
-    parser.add_argument("--attempt-forward", action="store_true")
-    parser.add_argument("--text-length", type=int, default=192)
+    parser.add_argument("--state-dim", type=int, default=8)
+    parser.add_argument("--action-dim", type=int, default=7)
+    parser.add_argument("--text-length", type=int, default=140)
     parser.add_argument("--latent-frames", type=int, default=7)
-    parser.add_argument("--latent-height", type=int, default=28)
-    parser.add_argument("--latent-width", type=int, default=56)
+    parser.add_argument("--latent-height", type=int, default=14)
+    parser.add_argument("--latent-width", type=int, default=28)
     return parser.parse_args()
 
 

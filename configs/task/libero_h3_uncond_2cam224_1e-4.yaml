@@ -55,7 +55,7 @@ save_every: 10000
 # A full ZeRO-2 state is about 166 GiB. Retain only the newest two states and
 # weights so the cache plus checkpoints stay within the local 2.5 TiB budget.
 max_checkpoints: 2
-# Full-video and action flow-matching losses are both active in Scheme A.
+# Full-video and action flow-matching losses are both active in Scheme B.
 eval_every: 0
 
 # 1 sample/GPU x 8 GPUs x 16 accumulation steps keeps global batch 128.

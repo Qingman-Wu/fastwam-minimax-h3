@@ -1,6 +1,10 @@
+import sys
+from argparse import Namespace
+
 import pytest
 import torch
 
+import scripts.audit_h3_scheme_b as scheme_b_audit
 from scripts.diagnose_h3_joint_gradient import (
     _action_rollout_metrics,
     _beta_sweep,
@@ -8,10 +12,21 @@ from scripts.diagnose_h3_joint_gradient import (
     _representation_drift,
 )
 from scripts.audit_h3_scheme_b import (
+    _condition_cache_report,
+    _parse_args,
     _parameter_audit,
     _set_scheme_b_trainability,
+    _vae_cache_report,
 )
 from scripts.smoke_h3_b2_memory import _PaddedH3ConditionDataset
+from fastwam.datasets.h3_condition_cache import (
+    initialize_h3_condition_cache,
+    save_h3_condition_cache,
+)
+from fastwam.datasets.h3_vae_cache import (
+    initialize_h3_vae_cache,
+    save_h3_vae_cache,
+)
 from fastwam.models.minimax_h3.video_dit import (
     H3LoRALinear,
     MiniMaxH3VideoBackbone,
@@ -162,3 +177,119 @@ def test_scheme_b_parameter_audit_is_exclusive_and_tracks_trainability():
     )
     assert audit["meta_parameter_names"] == []
     assert audit["meta_buffer_names"] == []
+
+
+def test_full_audit_defaults_to_libero_geometry_and_always_forwards(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "audit_h3_scheme_b.py",
+            "--mode",
+            "full-load",
+            "--model-path",
+            "/model",
+            "--output-json",
+            str(tmp_path / "audit.json"),
+        ],
+    )
+
+    args = _parse_args()
+
+    assert args.state_dim == 8
+    assert args.action_dim == 7
+    assert args.text_length == 140
+    assert args.latent_frames == 7
+    assert args.latent_height == 14
+    assert args.latent_width == 28
+    assert not hasattr(args, "attempt_forward")
+
+
+def test_audit_strictly_reads_cache_payloads(tmp_path):
+    vae_dir = tmp_path / "vae"
+    initialize_h3_vae_cache(
+        vae_dir,
+        vae_fingerprint="sha256:vae",
+        processor_signature="sha256:processor",
+    )
+    video = torch.zeros(3, 5, 32, 32)
+    vae_path = save_h3_vae_cache(
+        vae_dir,
+        video=video,
+        clean_keyframe_latents=torch.zeros(24, 1, 2, 2),
+        video_posterior_mean=torch.zeros(24, 2, 2, 2),
+        video_posterior_logvar=torch.zeros(24, 2, 2, 2),
+    )
+    condition_dir = tmp_path / "condition"
+    initialize_h3_condition_cache(
+        condition_dir,
+        qwen_checkpoint_fingerprint="sha256:qwen",
+        processor_fingerprint="sha256:processor",
+    )
+    condition_path = save_h3_condition_cache(
+        condition_dir,
+        first_frame=video[:, 0],
+        instruction="move",
+        embeddings=torch.zeros(3, 5120),
+        token_tags=torch.tensor([1, 0, 1]),
+    )
+
+    vae_report = _vae_cache_report(str(vae_dir))
+    condition_report = _condition_cache_report(str(condition_dir))
+
+    assert vae_report["status"] == "passed"
+    assert vae_report["sample_path"] == str(vae_path.resolve())
+    assert vae_report["posterior_shape"] == [24, 2, 2, 2]
+    assert condition_report["status"] == "passed"
+    assert condition_report["sample_path"] == str(condition_path.resolve())
+    assert condition_report["embedding_shape"] == [3, 5120]
+
+
+def test_full_audit_cannot_pass_when_forward_fails(monkeypatch, tmp_path):
+    class ForwardFailureBackbone:
+        action_horizon = 32
+
+        def forward_joint(self, **kwargs):
+            del kwargs
+            raise RuntimeError("forward sentinel")
+
+    monkeypatch.setattr(
+        scheme_b_audit,
+        "load_h3_video_backbone",
+        lambda *args, **kwargs: ForwardFailureBackbone(),
+    )
+    monkeypatch.setattr(
+        scheme_b_audit, "_set_scheme_b_trainability", lambda backbone: None
+    )
+    monkeypatch.setattr(
+        scheme_b_audit,
+        "_parameter_audit",
+        lambda backbone: {
+            "action_adaln_proj": {"parameters": 4_336_819_200},
+            "meta_parameter_names": [],
+            "meta_buffer_names": [],
+        },
+    )
+    monkeypatch.setattr(
+        scheme_b_audit, "_full_forward_inputs", lambda *args, **kwargs: {}
+    )
+    args = Namespace(
+        model_path=str(tmp_path),
+        vae_cache_dir=None,
+        condition_cache_dir=None,
+        state_dim=8,
+        action_dim=7,
+        text_length=140,
+        latent_frames=7,
+        latent_height=14,
+        latent_width=28,
+    )
+
+    report = scheme_b_audit._run_full_load(args, torch.device("cpu"))
+
+    assert report["status"] == "failed"
+    assert report["load"]["status"] == "passed"
+    assert report["forward"]["status"] == "failed"
+    assert report["forward"]["message"] == "forward sentinel"

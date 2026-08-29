@@ -1,10 +1,8 @@
 from contextlib import nullcontext
 
 import torch
-import torch.nn as nn
 import pytest
 
-from fastwam.models.minimax_h3.fastwam import FastWAMH3
 from fastwam.trainer import Wan22Trainer, _validate_evaluation_vae_contract
 
 
@@ -92,17 +90,3 @@ def test_cache_only_h3_allows_disabled_or_absent_validation():
 
     _validate_evaluation_vae_contract(model, val_dataset=[object()], eval_every=0)
     _validate_evaluation_vae_contract(model, val_dataset=None, eval_every=10)
-
-
-def test_trainer_train_mode_initialization_allows_cache_only_h3():
-    model = FastWAMH3.__new__(FastWAMH3)
-    nn.Module.__init__(model)
-    model.vae = None
-    model.text_conditioner = None
-    model.freeze_video_expert = False
-    model.video_expert = nn.Linear(2, 2)
-
-    Wan22Trainer._apply_dit_only_train_mode(model)
-
-    assert model.video_expert.training
-    assert all(parameter.requires_grad for parameter in model.parameters())

@@ -1169,11 +1169,18 @@ class MiniMaxH3VideoBackbone(nn.Module):
         h3_hidden = hidden[:, :h3_length]
         state_final_hidden = hidden[:, h3_length:action_start]
         action_hidden = hidden[:, action_start:]
+        current_video_position_ids = h3_position_ids[
+            :,
+            max_text_length + keyframe_rows : max_text_length + keyframe_rows + 1,
+        ]
         video_logits = self.final_layer(
             h3_hidden, time_embedding, h3_inverse_indices
         )[:, max_text_length + keyframe_rows :]
         video_prediction = -self.unpatchify(video_logits, video_meta)
         action_prediction = self.predict_action(action_hidden)
+        action_prediction = action_prediction.masked_fill(
+            ~action_valid.unsqueeze(-1), 0.0
+        )
         action_gate_abs_mean_by_layer = (
             torch.stack(action_gate_means)
             if action_gate_means
@@ -1207,7 +1214,7 @@ class MiniMaxH3VideoBackbone(nn.Module):
                 "action_progress": h3_progress_action,
                 "state_final_hidden": state_final_hidden.detach().clone(),
                 "state_mm_position_ids": state_position_ids,
-                "current_video_mm_position_ids": state_position_ids.clone(),
+                "current_video_mm_position_ids": current_video_position_ids,
                 "action_mm_position_ids": action_position_ids,
                 "state_rope_freqs": rope_freqs[:, h3_length:action_start],
                 "action_rope_freqs": rope_freqs[:, action_start:],

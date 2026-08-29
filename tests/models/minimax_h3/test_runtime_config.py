@@ -1,3 +1,4 @@
+import inspect
 from pathlib import Path
 import tomllib
 
@@ -46,7 +47,6 @@ def minimal_kwargs():
         "keyframe_condition_strength": 0.999,
         "video_fps": 24.0,
         "action_fps": 8.0,
-        "freeze_video_expert": True,
         "use_gradient_checkpointing": False,
         "model_dtype": torch.float32,
         "device": "cpu",
@@ -80,6 +80,15 @@ def test_runtime_wires_scheme_b_dimensions_schedulers_and_lora(monkeypatch):
     assert captured["use_gradient_checkpointing"] is False
 
 
+def test_scheme_b_does_not_expose_full_backbone_trainability_switch():
+    assert "freeze_video_expert" not in inspect.signature(
+        create_fastwam_h3
+    ).parameters
+    assert "freeze_video_expert" not in inspect.signature(
+        FastWAMH3.__init__
+    ).parameters
+
+
 def test_runtime_requires_complete_video_scheduler():
     kwargs = minimal_kwargs()
     kwargs["video_scheduler"] = None
@@ -110,6 +119,7 @@ def test_h3_yaml_selects_only_scheme_b_runtime():
     assert config.action_token_rope is True
     assert "action_dit_config" not in config
     assert "action_dit_pretrained_path" not in config
+    assert "freeze_video_expert" not in config
     assert config.loss.lambda_video == 1.0
     assert config.loss.lambda_action == 1.0
 

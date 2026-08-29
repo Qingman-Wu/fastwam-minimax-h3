@@ -96,7 +96,6 @@ def make_model(
         loss_lambda_action=1.0,
         video_fps=24.0,
         action_fps=None,
-        freeze_video_expert=True,
     )
 
 
@@ -125,20 +124,6 @@ def deterministic_training_loss(model, sample):
         action_noise=torch.zeros(1, 4, 3),
         keyframe_noise=torch.zeros(1, 2, 1, 2, 2),
     )
-
-
-def test_cache_only_h3_train_mode_allows_absent_frozen_encoders():
-    model = FastWAMH3.__new__(FastWAMH3)
-    nn.Module.__init__(model)
-    model.vae = None
-    model.text_conditioner = None
-    model.freeze_video_expert = False
-    model.video_expert = nn.Linear(2, 2)
-
-    returned = model.train()
-
-    assert returned is model
-    assert model.video_expert.training
 
 
 def test_cache_only_h3_eval_and_train_modes_allow_absent_vae():

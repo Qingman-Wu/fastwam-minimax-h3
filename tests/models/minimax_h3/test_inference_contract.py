@@ -104,7 +104,6 @@ def make_model(*, text_conditioner=None, torch_dtype=torch.float32):
         loss_lambda_action=1.0,
         video_fps=24.0,
         action_fps=None,
-        freeze_video_expert=True,
     )
 
 

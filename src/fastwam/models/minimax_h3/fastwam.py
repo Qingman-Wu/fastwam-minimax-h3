@@ -61,7 +61,6 @@ class FastWAMH3(nn.Module):
         loss_lambda_action: float = 1.0,
         video_fps: float = 24.0,
         action_fps: float | None = None,
-        freeze_video_expert: bool = True,
         h3_lora_rank: int = 0,
         h3_lora_alpha: float = 32.0,
         h3_lora_dropout: float = 0.0,
@@ -92,7 +91,6 @@ class FastWAMH3(nn.Module):
         self.loss_lambda_action = float(loss_lambda_action)
         self.video_fps = float(video_fps)
         self.action_fps = None if action_fps is None else float(action_fps)
-        self.freeze_video_expert = bool(freeze_video_expert)
         self.h3_lora_rank = int(h3_lora_rank)
         self.h3_lora_alpha = float(h3_lora_alpha)
         self.h3_lora_dropout = float(h3_lora_dropout)
@@ -119,13 +117,12 @@ class FastWAMH3(nn.Module):
             self.vae.requires_grad_(False).eval()
         if self.text_conditioner is not None:
             self.text_conditioner.requires_grad_(False).eval()
-        self.video_expert.requires_grad_(not self.freeze_video_expert)
-        if self.freeze_video_expert:
-            for branch in self._h3_lora_branches():
-                branch.requires_grad_(True)
-            for module in self.video_expert.scheme_b_trainable_modules():
-                module.requires_grad_(True)
-        self.video_expert.eval() if self.freeze_video_expert else self.video_expert.train()
+        self.video_expert.requires_grad_(False)
+        for branch in self._h3_lora_branches():
+            branch.requires_grad_(True)
+        for module in self.video_expert.scheme_b_trainable_modules():
+            module.requires_grad_(True)
+        self.video_expert.eval()
 
     @classmethod
     def from_pretrained(
@@ -154,7 +151,6 @@ class FastWAMH3(nn.Module):
         loss_lambda_action: float,
         video_fps: float,
         action_fps: float | None,
-        freeze_video_expert: bool,
         h3_lora_rank: int = 0,
         h3_lora_alpha: float = 32.0,
         h3_lora_dropout: float = 0.0,
@@ -207,7 +203,6 @@ class FastWAMH3(nn.Module):
             loss_lambda_action=loss_lambda_action,
             video_fps=video_fps,
             action_fps=action_fps,
-            freeze_video_expert=freeze_video_expert,
             h3_lora_rank=h3_lora_rank,
             h3_lora_alpha=h3_lora_alpha,
             h3_lora_dropout=h3_lora_dropout,
@@ -247,8 +242,6 @@ class FastWAMH3(nn.Module):
         return effective
 
     def trainable_modules(self) -> list[nn.Module]:
-        if not self.freeze_video_expert:
-            return [self.video_expert]
         modules = list(self.video_expert.scheme_b_trainable_modules())
         modules.extend(self._h3_lora_branches())
         return modules
@@ -259,12 +252,11 @@ class FastWAMH3(nn.Module):
             self.vae.eval()
         if self.text_conditioner is not None:
             self.text_conditioner.eval()
-        if self.freeze_video_expert:
-            self.video_expert.eval()
-            for module in self.video_expert.scheme_b_trainable_modules():
-                module.train(mode)
-            for branch in self._h3_lora_branches():
-                branch.train(mode)
+        self.video_expert.eval()
+        for module in self.video_expert.scheme_b_trainable_modules():
+            module.train(mode)
+        for branch in self._h3_lora_branches():
+            branch.train(mode)
         return self
 
     @staticmethod
