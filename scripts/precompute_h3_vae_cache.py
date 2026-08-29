@@ -75,6 +75,71 @@ def _strict_dataset_getter(dataset):
     return getter
 
 
+class _StrictVideoSubset(torch.utils.data.Dataset):
+    """Map rank-local indices through the non-substituting dataset path."""
+
+    def __init__(self, dataset, indices: list[int]) -> None:
+        self.dataset = dataset
+        self.indices = tuple(int(index) for index in indices)
+        _strict_dataset_getter(dataset)
+
+    def __len__(self) -> int:
+        return len(self.indices)
+
+    def __getitem__(self, index: int) -> torch.Tensor:
+        sample = _strict_dataset_getter(self.dataset)(self.indices[index])
+        return sample["video"]
+
+
+def _build_strict_video_loader(
+    dataset,
+    indices: list[int],
+    *,
+    batch_size: int,
+    num_workers: int,
+) -> torch.utils.data.DataLoader:
+    return torch.utils.data.DataLoader(
+        _StrictVideoSubset(dataset, indices),
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=torch.cuda.is_available(),
+        multiprocessing_context="spawn" if num_workers > 0 else None,
+    )
+
+
+def _encode_and_save_clips(
+    cache_dir: str | Path,
+    *,
+    vae: MiniMaxH3VAEAdapter,
+    videos: list[torch.Tensor],
+    device: torch.device,
+) -> list[Path]:
+    """Encode prefetched clips independently and save per-clip payloads."""
+
+    if not videos:
+        return []
+    paths = []
+    for video in videos:
+        batched = video.unsqueeze(0).to(
+            device=device, dtype=torch.float32, non_blocking=True
+        )
+        keyframe = vae.encode_keyframe_condition(
+            batched[:, :, 0], seed=42
+        )[0]
+        mean, logvar = vae.encode_video_posterior(batched)
+        paths.append(
+            save_h3_vae_cache(
+                cache_dir,
+                video=video,
+                clean_keyframe_latents=keyframe,
+                video_posterior_mean=mean[0],
+                video_posterior_logvar=logvar[0],
+            )
+        )
+    return paths
+
+
 def _fingerprint_directory(path: Path) -> str:
     files = sorted(
         item
@@ -126,7 +191,7 @@ def main(cfg: DictConfig) -> None:
     dataset_config["text_embedding_cache_dir"] = None
     dataset_config["h3_vae_cache_dir"] = None
     dataset = instantiate(dataset_config)
-    strict_getter = _strict_dataset_getter(dataset)
+    _strict_dataset_getter(dataset)
 
     component_dir = Path(str(cfg.model.model_path)) / "video_vae"
     fingerprint = _fingerprint_directory(component_dir)
@@ -143,43 +208,63 @@ def main(cfg: DictConfig) -> None:
     vae = MiniMaxH3VAEAdapter(
         component_dir, device=device, dtype=torch.float32
     )
+    prefetch_batch_size = int(cfg.get("vae_cache_prefetch_batch_size", 1))
+    if prefetch_batch_size < 1:
+        raise ValueError("vae_cache_prefetch_batch_size must be positive")
+    cache_num_workers = int(
+        cfg.get("vae_cache_num_workers", cfg.get("num_workers", 0))
+    )
+    if cache_num_workers < 0:
+        raise ValueError("vae_cache_num_workers must be non-negative")
 
     sample_count = len(dataset)
     max_samples = cfg.get("max_samples")
     if max_samples is not None:
         sample_count = min(sample_count, int(max_samples))
     indices = list(range(rank, sample_count, world_size))
+    loader = _build_strict_video_loader(
+        dataset,
+        indices,
+        batch_size=prefetch_batch_size,
+        num_workers=cache_num_workers,
+    )
     progress = tqdm(
         total=len(indices), disable=rank != 0, desc="H3 FP32 VAE cache"
     )
     written = 0
     skipped = 0
-    for index in indices:
-        sample = strict_getter(index)
-        video = sample["video"]
-        path = h3_vae_cache_path(cache_dir, video)
-        if not overwrite and _existing_cache_is_valid(
-            cache_dir, video=video, path=path
-        ):
-            skipped += 1
-            progress.update()
-            continue
-        batched = video.unsqueeze(0).to(device=device, dtype=torch.float32)
-        keyframe = vae.encode_keyframe_condition(
-            batched[:, :, 0], seed=42
-        )[0]
-        mean, logvar = vae.encode_video_posterior(batched)
-        save_h3_vae_cache(
+    pending_videos: list[torch.Tensor] = []
+
+    def flush_pending() -> None:
+        nonlocal written
+        if not pending_videos:
+            return
+        batch_size = len(pending_videos)
+        _encode_and_save_clips(
             cache_dir,
-            video=video,
-            clean_keyframe_latents=keyframe,
-            video_posterior_mean=mean[0],
-            video_posterior_logvar=logvar[0],
+            vae=vae,
+            videos=pending_videos,
+            device=device,
         )
-        written += 1
-        progress.update()
+        pending_videos.clear()
+        written += batch_size
+        progress.update(batch_size)
         if rank == 0:
             progress.set_postfix(written=written, skipped=skipped)
+
+    for video_batch in loader:
+        for video in video_batch.unbind(dim=0):
+            path = h3_vae_cache_path(cache_dir, video)
+            if not overwrite and _existing_cache_is_valid(
+                cache_dir, video=video, path=path
+            ):
+                skipped += 1
+                progress.update()
+                continue
+            pending_videos.append(video)
+            if len(pending_videos) == prefetch_batch_size:
+                flush_pending()
+    flush_pending()
     progress.close()
     if rank == 0:
         logging.getLogger(__name__).info(

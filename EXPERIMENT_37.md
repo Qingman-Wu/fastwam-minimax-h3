@@ -928,66 +928,57 @@ num_frames = 33
 action_video_freq_ratio = 4
 ```
 
-实验 37 override：
+当前 H3 方案 A override：
 
 ```text
-action_video_freq_ratio = 8
+action_video_freq_ratio = null
+num_video_frames = 22
 ```
 
 因此 33 个机器人时间步产生：
 
 ```text
 32 action steps
-5 sampled video frames: index 0,8,16,24,32
+22 sampled RGB frames: index 0,2,3,5,6,8,9,11,12,14,15,
+                       17,18,20,21,23,24,26,27,29,30,32
 ```
 
-这样满足代码对 `(num_frames-1)/ratio` 可被 4 整除的约束，也得到 H3 适配时计划使用的 5 帧输入。
+22 帧属于 H3 原生 `5+17k` 时间族，经过官方 VAE 得到 7 个完整视频
+target latent。独立的第一帧 keyframe latent 只作为 near-clean condition，
+不占用这 7 个 target latent 的 loss 行。
 
-但是当前模型只使用第 0 帧。因此“5 帧满足 H3 frame family”的设计在当前 action-only 实现中没有实际参与 H3 video encoding。
+32 个 action 覆盖与 21 个视觉间隔相同的完整时间范围，因此 Action
+MM-RoPE 使用等效时钟 `24 * 32 / 21 = 36.5714285714`。
 
 ---
 
-## 14. 文本 embedding
+## 14. H3 原生多模态 condition cache
 
-FastWAM release 不包含预计算 task embedding，因此本地读取四个子集的：
-
-```text
-meta/tasks.jsonl
-```
-
-共得到 40 条唯一 instruction。
-
-使用 Wan UMT5 text encoder 生成：
+当前方案不再使用 Wan UMT5 `[128,4096]` text-only cache。H3 官方
+Qwen3-VL 同时读取第一帧 `f0` 和 instruction，并缓存 layer-50 condition：
 
 ```text
-40 files
-总大小约 41MB
-每个 context shape [128,4096]
+prompt_embeds         [L,5120]
+prompt_token_tags     [L]，0=vision，1=text
+prompt_attention_mask [L]
 ```
 
-cache 路径：
+当前 task contract：
 
 ```text
-data/text_embeds_cache/libero/
+text_embedding_cache_dir = null
+h3_condition_cache_dir = data/h3_condition_cache/libero_2cam224
+model.load_text_encoder = false
 ```
 
-UMT5 权重通过 ModelScope intra-cloud 下载，约 10.6GB，位置：
-
-```text
-/root/wuqingman/models/wan/
-```
-
-生成命令：
+训练不加载 32B Qwen encoder，只读取已生成的原生 H3 cache。生成入口为：
 
 ```bash
-DIFFSYNTH_MODEL_BASE_PATH=/root/wuqingman/models/wan \
 PYTHONPATH=src \
 /root/wuqingman/.venv-fastwam/bin/python \
-scripts/precompute_text_embeds.py \
+scripts/precompute_h3_conditions.py \
 task=libero_h3_uncond_2cam224_1e-4
 ```
-
-重要偏离：这不是 H3 官方 Qwen3-VL embedding。当前只能称作“H3 visual backbone + Wan UMT5 task conditioning”。
 
 ---
 
@@ -1018,7 +1009,7 @@ torchvision    0.22.1+cu128
 accelerate     1.12.0
 DeepSpeed      0.18.5
 diffusers      0.32.2
-transformers   4.49.0
+transformers   4.57.6
 safetensors    0.5.3
 datasets       3.6.0
 ModelScope     1.34.0

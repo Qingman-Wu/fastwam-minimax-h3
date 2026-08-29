@@ -228,10 +228,18 @@ class MiniMaxH3VAEAdapter(nn.Module):
         )
         pixels = pixels_uint8.to(target_device, dtype=torch.float32).div(255.0)
         transformed = self.vae.processor.transform_tensor(pixels).to(torch.float32)
-        moments = self.vae._adaptive_encode(transformed.unsqueeze(2))
-        distribution = self._distribution_cls(moments)
-        generator = torch.Generator(device="cpu").manual_seed(int(seed))
-        latents = distribution.sample(generator=generator)
+        latents = []
+        # Both encoding and sampling stay per-sample: the official FP32 VAE is
+        # numerically batch-shape-dependent, and a fixed seed is a per-sample
+        # cache contract rather than one shared RNG stream for the whole batch.
+        for sample in transformed.unbind(dim=0):
+            moments = self.vae._adaptive_encode(
+                sample.unsqueeze(0).unsqueeze(2)
+            )
+            distribution = self._distribution_cls(moments)
+            generator = torch.Generator(device="cpu").manual_seed(int(seed))
+            latents.append(distribution.sample(generator=generator))
+        latents = torch.cat(latents, dim=0)
         latents = self.vae.trim_code(latents, 1)
         # Official FL2VA rounds the sampled raw condition to FP16 before
         # applying FP32 latent normalization.

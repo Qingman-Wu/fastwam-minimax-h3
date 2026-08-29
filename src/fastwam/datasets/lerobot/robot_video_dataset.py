@@ -32,6 +32,53 @@ logger = get_logger(__name__)
 
 DEFAULT_PROMPT = "A video recorded from a robot's point of view executing the following instruction: {task}"
 
+
+def build_video_sample_indices(
+    *,
+    num_frames: int,
+    action_video_freq_ratio: Optional[int],
+    num_video_frames: Optional[int],
+) -> list[int]:
+    """Build either the legacy strided or an explicit uniform RGB timeline."""
+
+    num_frames = int(num_frames)
+    if num_frames < 2:
+        raise ValueError(f"num_frames must be at least 2, got {num_frames}")
+    if (action_video_freq_ratio is None) == (num_video_frames is None):
+        raise ValueError(
+            "Set exactly one of action_video_freq_ratio or num_video_frames"
+        )
+    if num_video_frames is not None:
+        num_video_frames = int(num_video_frames)
+        if not 2 <= num_video_frames <= num_frames:
+            raise ValueError(
+                "num_video_frames must be between 2 and num_frames, got "
+                f"{num_video_frames} and {num_frames}"
+            )
+        denominator = num_video_frames - 1
+        indices = [
+            round(index * (num_frames - 1) / denominator)
+            for index in range(num_video_frames)
+        ]
+        if len(indices) != len(set(indices)):
+            raise ValueError("num_video_frames produced duplicate RGB indices")
+        return indices
+
+    action_video_freq_ratio = int(action_video_freq_ratio)
+    if action_video_freq_ratio < 1:
+        raise ValueError("action_video_freq_ratio must be positive")
+    if (num_frames - 1) % action_video_freq_ratio:
+        raise ValueError(
+            "num_frames-1 must be divisible by action_video_freq_ratio, got "
+            f"{num_frames - 1} and {action_video_freq_ratio}"
+        )
+    if ((num_frames - 1) // action_video_freq_ratio) % 4:
+        raise ValueError(
+            "video transitions must be divisible by 4 for Wan tokenization, got "
+            f"{(num_frames - 1) // action_video_freq_ratio}"
+        )
+    return list(range(0, num_frames, action_video_freq_ratio))
+
 class RobotVideoDataset(torch.utils.data.Dataset):
     def __init__(
         self,
@@ -49,7 +96,8 @@ class RobotVideoDataset(torch.utils.data.Dataset):
         val_set_proportion=0.05,
         is_training_set=False,
         global_sample_stride=1,
-        action_video_freq_ratio: int = 1,
+        action_video_freq_ratio: Optional[int] = 1,
+        num_video_frames: Optional[int] = None,
         skip_padding_as_possible: bool = False,
         max_padding_retry: int = 3,
         max_replacement_rate: float = 0.001,
@@ -69,12 +117,12 @@ class RobotVideoDataset(torch.utils.data.Dataset):
     
         self.num_frames = num_frames
         self.action_video_freq_ratio = action_video_freq_ratio
-        
-        assert (num_frames - 1) % self.action_video_freq_ratio == 0, \
-            f"num_frames-1 must be divisible by action_video_freq_ratio, got {num_frames - 1} and {self.action_video_freq_ratio}"
-        assert ((num_frames - 1) // self.action_video_freq_ratio) % 4 == 0, \
-            f"video frames must be divisible by 4 for tokenization, got {(num_frames - 1) // self.action_video_freq_ratio}"
-        self.video_sample_indices = list(range(0, num_frames, self.action_video_freq_ratio))
+        self.num_video_frames = num_video_frames
+        self.video_sample_indices = build_video_sample_indices(
+            num_frames=num_frames,
+            action_video_freq_ratio=action_video_freq_ratio,
+            num_video_frames=num_video_frames,
+        )
 
         self.camera_key = camera_key
         self.lerobot_dataset._set_return_images(True)
@@ -267,7 +315,10 @@ class RobotVideoDataset(torch.utils.data.Dataset):
         proprio = sample["proprio"][:-1, :] # [T-1, state_dim]， to align with action
         if video.shape[1] <= 1:
             raise ValueError(f"`video` must have at least 2 frames, got shape {tuple(video.shape)}")
-        if action.shape[0] % (video.shape[1] - 1) != 0:
+        if (
+            self.action_video_freq_ratio is not None
+            and action.shape[0] % (video.shape[1] - 1) != 0
+        ):
             raise ValueError(
                 f"`action` horizon must be divisible by `video` transitions, got {action.shape[0]} and {video.shape[1] - 1}"
             )

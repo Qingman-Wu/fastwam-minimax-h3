@@ -110,7 +110,17 @@ class H3RoPE(nn.Module):
         super().__init__()
         self.inv_freq_len = int(inv_freq_len)
         steps = torch.arange(inv_freq_len, dtype=torch.float32)
-        self.inv_freq = nn.Parameter(1.0 / (10000.0 ** (steps / inv_freq_len)))
+        self.register_buffer(
+            "inv_freq",
+            1.0 / (10000.0 ** (steps / inv_freq_len)),
+        )
+
+    def _apply(self, fn):
+        super()._apply(fn)
+        # RoPE frequencies are fixed checkpoint state and must not be trained
+        # or silently rounded when the Action Expert is moved to BF16.
+        self._buffers["inv_freq"] = self.inv_freq.float()
+        return self
 
     def forward(self, position_ids: torch.Tensor) -> torch.Tensor:
         # position_ids: [S, 3] in (time, height, width) order.

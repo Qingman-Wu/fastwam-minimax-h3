@@ -399,6 +399,7 @@ class H3ActionDiT(nn.Module):
                     f"H3 ActionDiT meta mismatch for {key}: expected {expected}, got {got}"
                 )
         state = model.state_dict()
+        buffer_keys = set(dict(model.named_buffers()))
         expected_keys = cls.backbone_key_set(state)
         loaded = payload["backbone_state_dict"]
         if set(loaded) != expected_keys:
@@ -414,7 +415,8 @@ class H3ActionDiT(nn.Module):
                     f"H3 ActionDiT shape mismatch for {key}: "
                     f"expected {tuple(state[key].shape)}, got {tuple(value.shape)}"
                 )
-            state[key] = value.to(device=device, dtype=dtype)
+            target_dtype = state[key].dtype if key in buffer_keys else dtype
+            state[key] = value.to(device=device, dtype=target_dtype)
         model.load_state_dict(state, strict=True)
         return model
 

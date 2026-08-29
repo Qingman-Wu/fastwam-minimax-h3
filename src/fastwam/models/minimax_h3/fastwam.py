@@ -741,7 +741,18 @@ class FastWAMH3(nn.Module):
     ) -> dict[str, Any]:
         """Jointly sample video latents and actions, with optional pixel decode."""
 
-        del negative_prompt, text_cfg_scale, action_cfg_scale, tiled
+        if (
+            negative_prompt not in (None, "")
+            or float(text_cfg_scale) != 1.0
+            or float(action_cfg_scale) != 1.0
+        ):
+            raise NotImplementedError(
+                "FastWAM-H3 Scheme A uses the CFG-distilled H3 single-branch "
+                "sampler: negative_prompt must be empty and both CFG scales "
+                "must be 1.0. Action CFG is not defined because action is a "
+                "joint prediction target, not a video input condition."
+            )
+        del tiled
         if decode_video and int(num_frames) == 5:
             raise NotImplementedError(
                 "Five-frame H3 latent rollout is supported, but the released "

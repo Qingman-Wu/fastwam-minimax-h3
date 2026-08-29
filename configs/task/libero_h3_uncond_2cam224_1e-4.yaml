@@ -5,37 +5,42 @@ defaults:
   - override /model: fastwam_h3
   - _self_
 
-# Keep the original 32-step action horizon, but sample five visual frames.
-# H3 uses the 17k+5 frame family; five is the smallest valid uncond smoke-test
-# length and gives four transitions with eight actions per transition.
+# Keep the original 32-step action horizon and uniformly select 22 RGB frames,
+# including both endpoints. H3 maps 22 RGB frames to seven target latents.
 data:
   train:
-    action_video_freq_ratio: 8
+    action_video_freq_ratio: null
+    num_video_frames: 22
     # H3 Qwen3-VL consumes f0 and instruction together; Wan/T5 text-only
     # embeddings are not compatible with this conditioning path.
     text_embedding_cache_dir: null
     h3_condition_cache_dir: ./data/h3_condition_cache/libero_2cam224
+    # The content hash already includes the clip tensor, but a geometry-specific
+    # directory also prevents accidentally mixing the old five-frame cache.
+    h3_vae_cache_dir: ./data/h3_vae_cache/libero_2cam224_f22
     skip_padding_as_possible: true
     max_padding_retry: 50
 
-# B=2/no-GC is the fastest verified 8xH20 setting (~2.38 samples/s).
-# A real-cache accumulation=8 step peaked at 90.08 GiB allocated / 92.97 GiB
-# reserved on 95.08-GiB GPUs. Current cache rows max at 140; synthetic 192-row
-# conditions OOM, so condition-length growth requires a new memory smoke.
-batch_size: 2
+# Seven video latent rows are materially larger than the previous two-row
+# target. Start production at the conservative B=1/GC setting until the new
+# geometry has its own measured memory smoke.
+batch_size: 1
 num_workers: 4
+
+# Decode/resize exact 22-frame clips ahead of the GPU VAE. VAE encoding remains
+# per sample because official FP32 outputs change slightly with batch shape.
+vae_cache_prefetch_batch_size: 2
+vae_cache_num_workers: 4
 
 model:
   # Training reads exact Qwen layer-50 f0+instruction rows from the native
   # cache so the 32B encoder and H3 Video Expert never share one GPU.
   load_text_encoder: false
-  # Joint-gradient benchmark: B=2/no-GC reaches ~2.38 samples/s versus
-  # B=1/no-GC at ~1.75 and B=1/GC at ~1.50 samples/s.
-  mot_checkpoint_mixed_attn: false
-  # The 32 action rows cover the four transitions of five visual frames.
-  # On H3's native 24-fps RoPE clock, eight controls per visual interval
-  # therefore correspond to an effective action rate of 24 * 8 = 192.
-  action_fps: 192.0
+  load_vae: false
+  mot_checkpoint_mixed_attn: true
+  # The 32 action rows span the same complete interval as 21 visual
+  # transitions: 24 * 32 / 21. This is an assertion of the derived clock.
+  action_fps: 36.57142857142857
 
 lr_scheduler_type: "cosine"
 learning_rate: 1.0e-4
@@ -53,8 +58,8 @@ max_checkpoints: 2
 # Full-video and action flow-matching losses are both active in Scheme A.
 eval_every: 0
 
-# 2 samples/GPU x 8 GPUs x 8 accumulation steps keeps global batch 128.
-gradient_accumulation_steps: 8
+# 1 sample/GPU x 8 GPUs x 16 accumulation steps keeps global batch 128.
+gradient_accumulation_steps: 16
 weight_decay: 1.0e-2
 # Action-only H3 checkpoints use the incompatible pre-Scheme-A schema.
 resume: null

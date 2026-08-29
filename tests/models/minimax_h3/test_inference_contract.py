@@ -265,6 +265,25 @@ def test_inference_requires_two_or_more_h3_sigma_points():
         model.infer(**kwargs)
 
 
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("negative_prompt", "low quality"),
+        ("text_cfg_scale", 2.0),
+        ("action_cfg_scale", 2.0),
+    ],
+)
+def test_cfg_free_inference_rejects_non_default_cfg_arguments(name, value):
+    model = make_model()
+    kwargs = infer_kwargs()
+    kwargs[name] = value
+
+    with pytest.raises(NotImplementedError, match="CFG-distilled"):
+        model.infer(**kwargs)
+
+    assert not model.video_expert.calls
+
+
 def test_configured_action_rope_clock_must_match_frame_action_layout():
     model = make_model()
     model.action_fps = 8.0

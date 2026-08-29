@@ -18,7 +18,10 @@ class TinyVAE(nn.Module):
         batch = video.shape[0]
         if process_image:
             return torch.full((batch, 2, 1, 2, 2), 3.0, device=video.device)
-        latent = torch.full((batch, 2, 2, 2, 2), 2.0, device=video.device)
+        latent_frames = 2 + 5 * ((video.shape[2] - 5) // 17)
+        latent = torch.full(
+            (batch, 2, latent_frames, 2, 2), 2.0, device=video.device
+        )
         latent[:, :, 0] = self.first_latent_value
         return latent
 
@@ -196,6 +199,53 @@ def test_training_encodes_full_video_once_and_keyframe_separately():
     assert inputs["clean_keyframe_latents"].data_ptr() != inputs[
         "noisy_video_latents"
     ].data_ptr()
+
+
+def test_22_rgb_frames_noise_and_supervise_all_seven_target_latents():
+    model = make_model()
+    sample = make_sample()
+    sample["video"] = torch.zeros(1, 3, 22, 32, 32)
+    sample["action"] = torch.ones(1, 32, 3)
+    sample["action_is_pad"] = torch.zeros(1, 32, dtype=torch.bool)
+
+    loss, metrics = model.training_loss(
+        sample,
+        base_progress=torch.tensor([0.5]),
+        video_noise=torch.zeros(1, 2, 7, 2, 2),
+        action_noise=torch.zeros(1, 32, 3),
+        keyframe_noise=torch.zeros(1, 2, 1, 2, 2),
+    )
+
+    inputs = model.video_expert.last_inputs
+    assert inputs["noisy_video_latents"].shape == (1, 2, 7, 2, 2)
+    assert inputs["clean_keyframe_latents"].shape == (1, 2, 1, 2, 2)
+    assert torch.isfinite(loss)
+    assert metrics["loss_video"] > 0
+
+
+def test_each_of_seven_cached_video_latents_contributes_to_loss():
+    for latent_index in range(7):
+        model = make_model(vae=False)
+        sample = make_sample()
+        sample["video"] = torch.zeros(1, 3, 22, 32, 32)
+        sample["action"] = torch.ones(1, 32, 3)
+        sample["action_is_pad"] = torch.zeros(1, 32, dtype=torch.bool)
+        sample["video_posterior_mean"] = torch.zeros(1, 2, 7, 2, 2)
+        sample["video_posterior_mean"][:, :, latent_index] = 1.0
+        sample["video_posterior_logvar"] = torch.full(
+            (1, 2, 7, 2, 2), -1.0e9
+        )
+        sample["clean_keyframe_latents"] = torch.zeros(1, 2, 1, 2, 2)
+
+        _, metrics = model.training_loss(
+            sample,
+            base_progress=torch.tensor([0.5]),
+            video_noise=torch.zeros(1, 2, 7, 2, 2),
+            action_noise=torch.zeros(1, 32, 3),
+            keyframe_noise=torch.zeros(1, 2, 1, 2, 2),
+        )
+
+        assert metrics["loss_video"] > 0, latent_index
 
 
 def test_training_can_skip_vae_when_static_latents_are_cached():

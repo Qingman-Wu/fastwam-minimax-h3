@@ -126,11 +126,19 @@ def test_h3_task_uses_native_prompt_path_and_no_t5_cache():
 
     assert config.data.train.text_embedding_cache_dir is None
     assert config.data.train.h3_condition_cache_dir is not None
+    assert config.data.train.h3_vae_cache_dir.endswith("libero_2cam224_f22")
     assert config.data.train.max_padding_retry == 50
-    assert config.model.action_fps == 192.0
+    assert config.model.action_fps == pytest.approx(24.0 * 32 / 21)
     assert config.model.load_text_encoder is False
+    assert config.model.load_vae is False
     assert data_config.train.num_frames == 33
-    assert config.data.train.action_video_freq_ratio == 8
+    assert config.data.train.num_video_frames == 22
+    assert config.data.train.action_video_freq_ratio is None
+    assert config.vae_cache_prefetch_batch_size == 2
+    assert config.vae_cache_num_workers == 4
+    assert config.batch_size == 1
+    assert config.model.mot_checkpoint_mixed_attn is True
+    assert config.gradient_accumulation_steps == 16
 
 
 def test_transformers_pin_exposes_qwen3_vl_release():

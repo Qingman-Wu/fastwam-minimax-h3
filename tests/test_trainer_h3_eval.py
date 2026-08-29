@@ -66,6 +66,20 @@ def test_h3_evaluate_skips_unsupported_pixel_metrics():
     }
 
 
+def test_h3_eval_sample_accepts_32_actions_with_22_rgb_frames():
+    sample = {
+        "video": torch.zeros(3, 22, 4, 4),
+        "prompt": "move",
+        "action": torch.zeros(32, 7),
+        "proprio": torch.zeros(32, 8),
+    }
+
+    batched = Wan22Trainer._to_batched_eval_sample(sample)
+
+    assert batched["video"].shape == (1, 3, 22, 4, 4)
+    assert batched["action_horizon"] == 32
+
+
 def test_cache_only_h3_rejects_periodic_inference_without_vae():
     model = type("CacheOnlyH3", (), {"vae": None})()
 

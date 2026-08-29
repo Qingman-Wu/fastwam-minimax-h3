@@ -1,6 +1,7 @@
 import pytest
 import torch
 import torch.nn as nn
+from types import MethodType
 
 from fastwam.datasets.h3_vae_cache import (
     _tensor_digest,
@@ -120,3 +121,90 @@ def test_normalized_posterior_preserves_raw_space_clamp_and_sampling():
     torch.testing.assert_close(
         cached_sample, expected_normalized, atol=1e-6, rtol=1e-6
     )
+
+
+def test_video_posterior_preserves_per_sample_fp32_encode_contract():
+    class IdentityProcessor:
+        def transform_tensor(self, value):
+            return value
+
+    class FakeVAE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.anchor = nn.Parameter(torch.zeros(()), requires_grad=False)
+            self.processor = IdentityProcessor()
+
+    class FakeDistribution:
+        def __init__(self, moments):
+            self.mean, self.logvar = moments.chunk(2, dim=1)
+
+    adapter = MiniMaxH3VAEAdapter.__new__(MiniMaxH3VAEAdapter)
+    nn.Module.__init__(adapter)
+    adapter.vae = FakeVAE()
+    adapter._distribution_cls = FakeDistribution
+    adapter.register_buffer(
+        "latents_mean", torch.zeros(1, 2, 1, 1, 1), persistent=False
+    )
+    adapter.register_buffer(
+        "latents_std", torch.ones(1, 2, 1, 1, 1), persistent=False
+    )
+    batch_sizes = []
+
+    def record_prefix_moments(self, transformed_video):
+        batch = 1 if transformed_video.ndim == 4 else transformed_video.shape[0]
+        batch_sizes.append(batch)
+        return torch.zeros(batch, 4, 2, 2, 2), 0
+
+    adapter._encode_prefix_moments = MethodType(record_prefix_moments, adapter)
+
+    mean, logvar = adapter.encode_video_posterior(
+        torch.zeros(3, 3, 5, 32, 32)
+    )
+
+    assert batch_sizes == [1, 1, 1]
+    assert mean.shape == logvar.shape == (3, 2, 2, 2, 2)
+
+
+def test_keyframe_seed_is_restarted_for_each_sample_in_a_cache_batch():
+    class IdentityProcessor:
+        def transform_tensor(self, value):
+            return value
+
+    class FakeVAE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.anchor = nn.Parameter(torch.zeros(()), requires_grad=False)
+            self.processor = IdentityProcessor()
+            self.batch_sizes = []
+
+        def _adaptive_encode(self, video):
+            self.batch_sizes.append(video.shape[0])
+            return torch.zeros(video.shape[0], 4, 1, 2, 2)
+
+        def trim_code(self, latents, _):
+            return latents
+
+    class SeededDistribution:
+        def __init__(self, moments):
+            self.mean = moments[:, :2]
+
+        def sample(self, generator):
+            return self.mean + torch.randn(self.mean.shape, generator=generator)
+
+    adapter = MiniMaxH3VAEAdapter.__new__(MiniMaxH3VAEAdapter)
+    nn.Module.__init__(adapter)
+    adapter.vae = FakeVAE()
+    adapter._distribution_cls = SeededDistribution
+    adapter.register_buffer(
+        "latents_mean", torch.zeros(1, 2, 1, 1, 1), persistent=False
+    )
+    adapter.register_buffer(
+        "latents_std", torch.ones(1, 2, 1, 1, 1), persistent=False
+    )
+
+    latents = adapter.encode_keyframe_condition(
+        torch.zeros(2, 3, 2, 2), seed=42
+    )
+
+    assert torch.equal(latents[0], latents[1])
+    assert adapter.vae.batch_sizes == [1, 1]

@@ -28,9 +28,11 @@ def make_tiny_action_dit(num_layers=0):
     return H3ActionDiT(**tiny_action_config(num_layers)).eval()
 
 
-def write_artifact_with_manifest(path):
+def write_artifact_with_manifest(path, *, rope_inv_freq=None):
     model = make_tiny_action_dit()
     state = model.state_dict()
+    if rope_inv_freq is not None:
+        state["rope.inv_freq"] = rope_inv_freq.clone()
     payload = {
         "meta": {key: getattr(model, key) for key in model.META_KEYS},
         "backbone_state_dict": {
@@ -109,6 +111,15 @@ def test_action_expert_uses_h3_three_axis_positions():
     )
 
 
+def test_action_rope_inv_freq_is_fixed_fp32_after_model_downcast():
+    model = make_tiny_action_dit().to(dtype=torch.bfloat16)
+
+    assert "rope.inv_freq" not in dict(model.named_parameters())
+    assert dict(model.named_buffers())["rope.inv_freq"].dtype == torch.float32
+    # Keep the released/action-artifact state-dict key compatible.
+    assert model.state_dict()["rope.inv_freq"].dtype == torch.float32
+
+
 def test_action_expert_rejects_missing_or_misaligned_state():
     model = make_tiny_action_dit()
     action = torch.randn(2, 4, 3)
@@ -141,6 +152,21 @@ def test_action_artifact_requires_and_validates_manifest(tmp_path):
 
     for key in expected.backbone_key_set(expected.state_dict()):
         assert torch.equal(loaded.state_dict()[key], expected.state_dict()[key])
+
+
+def test_action_artifact_loader_does_not_round_rope_buffer_to_bf16(tmp_path):
+    path = tmp_path / "action.pt"
+    inv_freq = torch.tensor([0.123456789], dtype=torch.float32)
+    write_artifact_with_manifest(path, rope_inv_freq=inv_freq)
+
+    loaded = H3ActionDiT.from_pretrained(
+        tiny_action_config(),
+        path,
+        dtype=torch.bfloat16,
+    )
+
+    assert torch.equal(loaded.rope.inv_freq, inv_freq)
+    assert not torch.equal(loaded.rope.inv_freq, inv_freq.bfloat16().float())
 
 
 def test_action_artifact_rejects_missing_manifest(tmp_path):
