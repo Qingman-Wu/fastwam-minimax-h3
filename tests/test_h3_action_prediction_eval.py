@@ -1,3 +1,4 @@
+import csv
 import json
 from pathlib import Path
 
@@ -5,6 +6,7 @@ import pytest
 import torch
 
 from fastwam.evaluation.h3_action_prediction import (
+    build_infer_kwargs,
     build_action_mask,
     checkpoint_metadata,
     compute_sample_statistics,
@@ -13,12 +15,16 @@ from fastwam.evaluation.h3_action_prediction import (
     git_provenance,
     locate_dataset_index,
     load_sample_manifest,
+    merge_worker_payloads,
+    partition_manifest_rows,
     select_formal_samples,
     suite_name_from_dataset_dir,
     summarize_statistics,
     validate_formal_manifest_layout,
+    validate_gripper_raw_range,
     validate_eval_mode,
     validate_formal_checkpoint_payload,
+    write_evaluation_outputs,
     write_sample_manifest,
 )
 from fastwam.datasets.lerobot.processors.fastwam_processor import FastWAMProcessor
@@ -247,7 +253,7 @@ def test_summary_pools_sums_instead_of_averaging_sample_means():
     }
 
 
-def _real_processor_with_literal_stats():
+def _real_processor_with_literal_stats(gripper_max=1.0):
     shape_meta = {
         "images": [],
         "action": [{"key": "default", "raw_shape": 7, "shape": 7}],
@@ -272,7 +278,7 @@ def _real_processor_with_literal_stats():
             "action": {
                 "default": {
                     "global_min": torch.zeros(7),
-                    "global_max": torch.tensor([2.0] * 6 + [1.0]),
+                    "global_max": torch.tensor([2.0] * 6 + [gripper_max]),
                 }
             },
             "state": {
@@ -311,6 +317,20 @@ def test_denormalize_action_pair_rejects_incompatible_proprio():
             pred_normalized=torch.zeros(2, 7),
             target_normalized=torch.zeros(2, 7),
             proprio_normalized=torch.zeros(3, 8),
+        )
+
+
+def test_gripper_raw_range_accepts_zero_to_one_training_stats():
+    assert validate_gripper_raw_range(_real_processor_with_literal_stats()) == (
+        0.0,
+        1.0,
+    )
+
+
+def test_gripper_raw_range_rejects_other_training_stats():
+    with pytest.raises(ValueError, match=r"gripper raw range must be \[0,1\]"):
+        validate_gripper_raw_range(
+            _real_processor_with_literal_stats(gripper_max=2.0)
         )
 
 
@@ -682,3 +702,272 @@ def test_formal_manifest_layout_requires_four_suites_ten_tasks_ten_samples():
 
     with pytest.raises(ValueError, match="400 rows"):
         validate_formal_manifest_layout(rows[:-1])
+
+
+def test_partition_is_stable_across_world_sizes():
+    rows = [{"dataset_index": index} for index in range(8)]
+
+    assert [
+        row["dataset_index"]
+        for row in partition_manifest_rows(rows, rank=1, world_size=3)
+    ] == [1, 4, 7]
+
+
+@pytest.mark.parametrize(
+    ("rank", "world_size", "message"),
+    [(-1, 2, "rank"), (2, 2, "rank"), (0, 0, "world_size")],
+)
+def test_partition_rejects_invalid_distributed_coordinates(
+    rank,
+    world_size,
+    message,
+):
+    with pytest.raises(ValueError, match=message):
+        partition_manifest_rows([], rank=rank, world_size=world_size)
+
+
+def _infer_sample():
+    return {
+        "video": torch.zeros(3, 5, 224, 448),
+        "action": torch.ones(32, 7),
+        "proprio": torch.arange(32 * 8, dtype=torch.float32).view(32, 8),
+        "proprio_dim_is_pad": torch.tensor(
+            [False, False, False, False, False, False, False, True]
+        ),
+        "prompt_embeds": torch.zeros(4, 5376),
+        "prompt_token_tags": torch.tensor([0, 1, 1, 2]),
+        "prompt_attention_mask": torch.tensor([True, True, True, False]),
+    }
+
+
+def test_infer_kwargs_never_include_ground_truth_action():
+    sample = _infer_sample()
+
+    kwargs = build_infer_kwargs(sample, flow_seed=3600)
+
+    assert "action" not in kwargs
+    assert kwargs["prompt"] is None
+    assert kwargs["num_video_frames"] == 5
+    assert kwargs["action_horizon"] == 32
+    assert kwargs["num_inference_steps"] == 10
+    assert kwargs["rand_device"] == "cpu"
+    assert kwargs["seed"] == 3600
+    assert kwargs["decode_video"] is False
+    assert torch.equal(kwargs["input_image"], sample["video"][:, 0])
+    assert torch.equal(kwargs["proprio"], sample["proprio"][0])
+    assert torch.equal(kwargs["prompt_embeds"], sample["prompt_embeds"])
+    assert torch.equal(
+        kwargs["prompt_token_tags"], sample["prompt_token_tags"]
+    )
+    assert torch.equal(
+        kwargs["prompt_attention_mask"], sample["prompt_attention_mask"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("field", "replacement", "message"),
+    [
+        ("video", torch.zeros(3, 4, 224, 448), r"video must be \[3,5,224,448\]"),
+        ("action", torch.zeros(31, 7), r"action must be \[32,7\]"),
+        ("proprio", torch.zeros(32, 7), r"proprio must be \[32,8\]"),
+        ("prompt_embeds", torch.zeros(4, 5120), "schema-5 prompt_embeds"),
+        ("prompt_token_tags", torch.zeros(3), "prompt_token_tags"),
+        ("prompt_attention_mask", torch.ones(3), "prompt_attention_mask"),
+    ],
+)
+def test_infer_kwargs_reject_incompatible_sample_contract(
+    field,
+    replacement,
+    message,
+):
+    sample = _infer_sample()
+    sample[field] = replacement
+
+    with pytest.raises(ValueError, match=message):
+        build_infer_kwargs(sample, flow_seed=3600)
+
+
+def _worker_merge_fixture():
+    manifest_rows = [
+        {
+            "dataset_index": 5,
+            "suite": "libero_spatial",
+            "task": "task-a",
+            "flow_seed": 3600,
+            "condition_cache_key": "a" * 64,
+        },
+        {
+            "dataset_index": 1,
+            "suite": "libero_spatial",
+            "task": "task-b",
+            "flow_seed": 3700,
+            "condition_cache_key": "b" * 64,
+        },
+        {
+            "dataset_index": 9,
+            "suite": "libero_spatial",
+            "task": "task-b",
+            "flow_seed": 3800,
+            "condition_cache_key": "c" * 64,
+        },
+    ]
+
+    def sample(row, error, support):
+        target = torch.zeros(32, 7)
+        pred = torch.full((32, 7), float(error))
+        valid_mask = torch.zeros(32, 7, dtype=torch.bool)
+        valid_mask.view(-1)[:support] = True
+        return {
+            **row,
+            "pred_normalized": pred,
+            "target_normalized": target,
+            "pred_raw": pred.clone(),
+            "target_raw": target.clone(),
+            "valid_mask": valid_mask,
+            "inference_wall_seconds": float(row["dataset_index"]),
+            "peak_allocated_gib": 1.0,
+            "peak_reserved_gib": 2.0,
+        }
+
+    worker_payloads = [
+        {
+            "schema_version": 1,
+            "rank": 0,
+            "world_size": 2,
+            "contract_fingerprint": "sha256:" + "d" * 64,
+            "samples": [
+                sample(manifest_rows[1], error=3.0, support=7),
+                sample(manifest_rows[0], error=1.0, support=1),
+            ],
+        },
+        {
+            "schema_version": 1,
+            "rank": 1,
+            "world_size": 2,
+            "contract_fingerprint": "sha256:" + "d" * 64,
+            "samples": [sample(manifest_rows[2], error=3.0, support=7)],
+        },
+    ]
+    return manifest_rows, worker_payloads
+
+
+def test_worker_merge_orders_manifest_and_pools_sufficient_statistics():
+    manifest_rows, worker_payloads = _worker_merge_fixture()
+
+    merged = merge_worker_payloads(
+        worker_payloads,
+        manifest_rows=manifest_rows,
+        expected_world_size=2,
+        expected_contract_fingerprint="sha256:" + "d" * 64,
+    )
+
+    assert [row["dataset_index"] for row in merged["samples"]] == [5, 1, 9]
+    assert merged["summary"]["pooled_overall"]["normalized"]["mae"] == (
+        pytest.approx(43.0 / 15.0)
+    )
+    assert merged["summary"]["macro_task"]["action_mae_normalized"] == (
+        pytest.approx(2.0)
+    )
+    assert merged["summary"]["macro_task"]["task_count"] == 2
+    assert set(merged["summary"]["by_task"]) == {
+        "libero_spatial/task-a",
+        "libero_spatial/task-b",
+    }
+    assert set(merged["summary"]["by_suite"]) == {"libero_spatial"}
+    assert len(merged["summary"]["by_horizon"]) == 32
+    assert len(merged["summary"]["by_dimension"]) == 7
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [
+        ("duplicate", "duplicate dataset index"),
+        ("missing", "missing dataset indices"),
+        ("metadata", "contract fingerprint"),
+    ],
+)
+def test_worker_merge_rejects_invalid_shards(mutation, message):
+    manifest_rows, worker_payloads = _worker_merge_fixture()
+    if mutation == "duplicate":
+        worker_payloads[1]["samples"][0]["dataset_index"] = 1
+    elif mutation == "missing":
+        worker_payloads[1]["samples"] = []
+    else:
+        worker_payloads[1]["contract_fingerprint"] = "sha256:" + "e" * 64
+
+    with pytest.raises(ValueError, match=message):
+        merge_worker_payloads(
+            worker_payloads,
+            manifest_rows=manifest_rows,
+            expected_world_size=2,
+            expected_contract_fingerprint="sha256:" + "d" * 64,
+        )
+
+
+def _report_metadata():
+    return {
+        "formal": False,
+        "formal_blockers": ["initialization_only"],
+        "provenance": {"commit": "abc"},
+        "contract": {"mode": "initialization-smoke"},
+        "checkpoint": {"initialization_only": True},
+        "dataset": {"sample_count": 3},
+        "condition_cache": {"schema_version": 5},
+        "runtime": {"world_size": 2},
+    }
+
+
+def test_report_and_csv_outputs_follow_strict_contract(tmp_path: Path):
+    manifest_rows, worker_payloads = _worker_merge_fixture()
+    merged = merge_worker_payloads(
+        worker_payloads,
+        manifest_rows=manifest_rows,
+        expected_world_size=2,
+        expected_contract_fingerprint="sha256:" + "d" * 64,
+    )
+
+    write_evaluation_outputs(
+        tmp_path,
+        merged=merged,
+        report_metadata=_report_metadata(),
+        contract={
+            "evaluation": "h3-offline-action-chunk-v1",
+            "mode": "initialization-smoke",
+            "num_samples": 3,
+        },
+    )
+
+    report = json.loads((tmp_path / "report.json").read_text())
+    assert report["schema_version"] == 1
+    assert report["evaluation"] == "h3-offline-action-chunk-v1"
+    assert report["summary"] == merged["summary"]
+    with (tmp_path / "rows.csv").open(newline="") as handle:
+        rows = list(csv.DictReader(handle))
+    assert [int(row["dataset_index"]) for row in rows] == [5, 1, 9]
+    assert rows[0]["mode"] == "initialization-smoke"
+    assert "action_mae_normalized" in rows[0]
+    assert "action_mae_raw" in rows[0]
+    assert "direction_accuracy" in rows[0]
+    assert "gripper_accuracy" in rows[0]
+    assert (tmp_path / "EVAL_CONTRACT.txt").read_text().splitlines() == [
+        "evaluation=h3-offline-action-chunk-v1",
+        "mode=initialization-smoke",
+        "num_samples=3",
+    ]
+    assert not list(tmp_path.glob(".*.tmp.*"))
+
+
+def test_report_rejects_nan_without_leaving_partial_files(tmp_path: Path):
+    metadata = _report_metadata()
+    metadata["runtime"]["wall_seconds"] = float("nan")
+
+    with pytest.raises(ValueError, match="JSON"):
+        write_evaluation_outputs(
+            tmp_path,
+            merged={"samples": [], "rows": [], "summary": {}},
+            report_metadata=metadata,
+            contract={"evaluation": "h3-offline-action-chunk-v1"},
+        )
+
+    assert not (tmp_path / "report.json").exists()
+    assert not list(tmp_path.glob(".*.tmp.*"))

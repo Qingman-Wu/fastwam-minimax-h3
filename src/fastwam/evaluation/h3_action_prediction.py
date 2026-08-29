@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 import hashlib
+import csv
+import io
 import json
 import os
 import subprocess
@@ -431,6 +433,28 @@ def denormalize_action_pair(
     return invert(pred_normalized), invert(target_normalized)
 
 
+def validate_gripper_raw_range(processor: Any) -> tuple[float, float]:
+    """Require the raw gripper normalization endpoints used by v1 metrics."""
+
+    low, high = denormalize_action_pair(
+        processor=processor,
+        pred_normalized=torch.full((1, ACTION_DIM), -1.0),
+        target_normalized=torch.full((1, ACTION_DIM), 1.0),
+        proprio_normalized=torch.zeros(1, 8),
+    )
+    lower = float(low[0, 6].item())
+    upper = float(high[0, 6].item())
+    if not (
+        math.isclose(lower, 0.0, rel_tol=0.0, abs_tol=1e-6)
+        and math.isclose(upper, 1.0, rel_tol=0.0, abs_tol=1e-6)
+    ):
+        raise ValueError(
+            "gripper raw range must be [0,1] for the v1 threshold, "
+            f"got [{lower},{upper}]"
+        )
+    return lower, upper
+
+
 def flow_seed_for_position(
     suite_id: int,
     task_id: int,
@@ -445,6 +469,104 @@ def flow_seed_for_position(
     ):
         raise ValueError("flow seed positions must be non-negative integers")
     return 3600 + suite_id * 1_000_000 + task_id * 10_000 + sample_id * 100
+
+
+def partition_manifest_rows(
+    rows: Sequence[dict[str, Any]],
+    *,
+    rank: int,
+    world_size: int,
+) -> list[dict[str, Any]]:
+    """Assign manifest rows by stable strided rank partitioning."""
+
+    if (
+        not isinstance(world_size, int)
+        or isinstance(world_size, bool)
+        or world_size <= 0
+    ):
+        raise ValueError("world_size must be a positive integer")
+    if (
+        not isinstance(rank, int)
+        or isinstance(rank, bool)
+        or rank < 0
+        or rank >= world_size
+    ):
+        raise ValueError("rank must satisfy 0 <= rank < world_size")
+    return [dict(row) for row in rows[rank::world_size]]
+
+
+def build_infer_kwargs(
+    sample: dict[str, Any],
+    *,
+    flow_seed: int,
+) -> dict[str, Any]:
+    """Build the fixed P1 H3 inference contract without target action input."""
+
+    video = sample.get("video")
+    action = sample.get("action")
+    proprio = sample.get("proprio")
+    prompt_embeds = sample.get("prompt_embeds")
+    prompt_token_tags = sample.get("prompt_token_tags")
+    prompt_attention_mask = sample.get("prompt_attention_mask")
+    if not isinstance(video, torch.Tensor) or tuple(video.shape) != (
+        3,
+        5,
+        224,
+        448,
+    ):
+        raise ValueError("video must be [3,5,224,448]")
+    if not isinstance(action, torch.Tensor) or tuple(action.shape) != (32, 7):
+        raise ValueError("action must be [32,7]")
+    if not isinstance(proprio, torch.Tensor) or tuple(proprio.shape) != (32, 8):
+        raise ValueError("proprio must be [32,8]")
+    if (
+        not isinstance(prompt_embeds, torch.Tensor)
+        or prompt_embeds.ndim != 2
+        or prompt_embeds.shape[1] != 5376
+        or prompt_embeds.shape[0] <= 0
+    ):
+        raise ValueError("schema-5 prompt_embeds must be [L,5376]")
+    token_count = int(prompt_embeds.shape[0])
+    if (
+        not isinstance(prompt_token_tags, torch.Tensor)
+        or tuple(prompt_token_tags.shape) != (token_count,)
+    ):
+        raise ValueError("prompt_token_tags must be [L] matching prompt_embeds")
+    if (
+        not isinstance(prompt_attention_mask, torch.Tensor)
+        or tuple(prompt_attention_mask.shape) != (token_count,)
+    ):
+        raise ValueError(
+            "prompt_attention_mask must be [L] matching prompt_embeds"
+        )
+    proprio_dim_is_pad = sample.get("proprio_dim_is_pad")
+    if proprio_dim_is_pad is not None and (
+        not isinstance(proprio_dim_is_pad, torch.Tensor)
+        or tuple(proprio_dim_is_pad.shape) != (8,)
+    ):
+        raise ValueError("proprio_dim_is_pad must be [8] when provided")
+    if (
+        not isinstance(flow_seed, int)
+        or isinstance(flow_seed, bool)
+        or flow_seed < 0
+    ):
+        raise ValueError("flow_seed must be a non-negative integer")
+
+    return {
+        "prompt": None,
+        "input_image": video[:, 0],
+        "num_video_frames": 5,
+        "action_horizon": 32,
+        "proprio": proprio[0],
+        "proprio_dim_is_pad": proprio_dim_is_pad,
+        "prompt_embeds": prompt_embeds,
+        "prompt_token_tags": prompt_token_tags,
+        "prompt_attention_mask": prompt_attention_mask,
+        "num_inference_steps": 10,
+        "seed": flow_seed,
+        "rand_device": "cpu",
+        "decode_video": False,
+    }
 
 
 def _selection_digest(row: dict[str, Any]) -> str:
@@ -833,3 +955,289 @@ def validate_formal_manifest_layout(rows: Sequence[dict[str, Any]]) -> None:
             raise ValueError(
                 f"formal manifest suite {suite} must have 10 tasks x 10 samples"
             )
+
+
+def _summary_scalars(summary: dict[str, Any]) -> dict[str, float | int | None]:
+    return {
+        "action_mae_normalized": summary["normalized"]["mae"],
+        "action_mse_normalized": summary["normalized"]["mse"],
+        "action_rmse_normalized": summary["normalized"]["rmse"],
+        "action_mae_raw": summary["raw"]["overall"]["mae"],
+        "action_mse_raw": summary["raw"]["overall"]["mse"],
+        "action_rmse_raw": summary["raw"]["overall"]["rmse"],
+        "translation_mae_raw": summary["raw"]["translation"]["mae"],
+        "translation_mse_raw": summary["raw"]["translation"]["mse"],
+        "translation_rmse_raw": summary["raw"]["translation"]["rmse"],
+        "rotation_mae_raw": summary["raw"]["rotation"]["mae"],
+        "rotation_mse_raw": summary["raw"]["rotation"]["mse"],
+        "rotation_rmse_raw": summary["raw"]["rotation"]["rmse"],
+        "gripper_mae_raw": summary["raw"]["gripper"]["mae"],
+        "gripper_mse_raw": summary["raw"]["gripper"]["mse"],
+        "gripper_rmse_raw": summary["raw"]["gripper"]["rmse"],
+        "direction_accuracy": summary["direction"]["overall"]["accuracy"],
+        "direction_support": summary["direction"]["overall"]["support"],
+        "translation_direction_accuracy": summary["direction"]["translation"][
+            "accuracy"
+        ],
+        "translation_direction_support": summary["direction"]["translation"][
+            "support"
+        ],
+        "rotation_direction_accuracy": summary["direction"]["rotation"][
+            "accuracy"
+        ],
+        "rotation_direction_support": summary["direction"]["rotation"]["support"],
+        "gripper_accuracy": summary["gripper"]["accuracy"],
+        "gripper_support": summary["gripper"]["support"],
+        "gripper_open_accuracy": summary["gripper"]["open_accuracy"],
+        "gripper_open_support": summary["gripper"]["open_support"],
+        "gripper_close_accuracy": summary["gripper"]["close_accuracy"],
+        "gripper_close_support": summary["gripper"]["close_support"],
+        "normalized_out_of_range_rate": summary["range"]["rate"],
+    }
+
+
+def _macro_task_scalars(
+    task_summaries: Sequence[dict[str, Any]],
+) -> dict[str, float | int | None]:
+    scalars = [_summary_scalars(summary) for summary in task_summaries]
+    result: dict[str, float | int | None] = {"task_count": len(scalars)}
+    for key in scalars[0]:
+        if key.endswith("_support"):
+            continue
+        values = [value[key] for value in scalars if value[key] is not None]
+        result[key] = (
+            None
+            if not values
+            else sum(float(value) for value in values) / len(values)
+        )
+    return result
+
+
+def merge_worker_payloads(
+    worker_payloads: Sequence[dict[str, Any]],
+    *,
+    manifest_rows: Sequence[dict[str, Any]],
+    expected_world_size: int,
+    expected_contract_fingerprint: str,
+) -> dict[str, Any]:
+    """Validate rank shards and recompute all aggregates in manifest order."""
+
+    if len(worker_payloads) != expected_world_size:
+        raise ValueError(
+            f"expected {expected_world_size} worker payloads, got {len(worker_payloads)}"
+        )
+    ranks: set[int] = set()
+    samples_by_index: dict[int, dict[str, Any]] = {}
+    for payload in worker_payloads:
+        rank = payload.get("rank")
+        if (
+            payload.get("schema_version") != 1
+            or payload.get("world_size") != expected_world_size
+            or not isinstance(rank, int)
+            or isinstance(rank, bool)
+            or rank < 0
+            or rank >= expected_world_size
+        ):
+            raise ValueError("worker shard metadata is incompatible")
+        if payload.get("contract_fingerprint") != expected_contract_fingerprint:
+            raise ValueError("worker contract fingerprint does not match")
+        if rank in ranks:
+            raise ValueError(f"duplicate worker rank: {rank}")
+        ranks.add(rank)
+        samples = payload.get("samples")
+        if not isinstance(samples, list):
+            raise ValueError("worker samples must be a list")
+        for sample in samples:
+            if not isinstance(sample, dict):
+                raise ValueError("worker sample must be an object")
+            dataset_index = sample.get("dataset_index")
+            if dataset_index in samples_by_index:
+                raise ValueError(f"duplicate dataset index: {dataset_index}")
+            samples_by_index[dataset_index] = dict(sample)
+    if ranks != set(range(expected_world_size)):
+        raise ValueError("worker rank set is incomplete")
+
+    manifest_indices = [row.get("dataset_index") for row in manifest_rows]
+    missing = set(manifest_indices) - set(samples_by_index)
+    extra = set(samples_by_index) - set(manifest_indices)
+    if missing:
+        raise ValueError(f"missing dataset indices: {sorted(missing)}")
+    if extra:
+        raise ValueError(f"unexpected dataset indices: {sorted(extra)}")
+
+    ordered_samples: list[dict[str, Any]] = []
+    statistics: list[dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
+    for manifest_row in manifest_rows:
+        dataset_index = int(manifest_row["dataset_index"])
+        sample = samples_by_index[dataset_index]
+        for field in (
+            "suite",
+            "task",
+            "flow_seed",
+            "condition_cache_key",
+        ):
+            if sample.get(field) != manifest_row.get(field):
+                raise ValueError(
+                    f"worker sample {dataset_index} {field} does not match manifest"
+                )
+        tensors = {
+            field: sample.get(field)
+            for field in (
+                "pred_normalized",
+                "target_normalized",
+                "pred_raw",
+                "target_raw",
+                "valid_mask",
+            )
+        }
+        if any(
+            not isinstance(value, torch.Tensor) or tuple(value.shape) != (32, 7)
+            for value in tensors.values()
+        ):
+            raise ValueError(
+                f"worker sample {dataset_index} action tensors must be [32,7]"
+            )
+        sample_statistics = compute_sample_statistics(**tensors)
+        statistics.append(sample_statistics)
+        sample["statistics"] = sample_statistics
+        ordered_samples.append(sample)
+        sample_summary = summarize_statistics([sample_statistics])
+        row = {
+            "dataset_index": dataset_index,
+            "suite": sample["suite"],
+            "task": sample["task"],
+            "flow_seed": sample["flow_seed"],
+            "condition_cache_key": sample["condition_cache_key"],
+            **_summary_scalars(sample_summary),
+        }
+        for field in (
+            "inference_wall_seconds",
+            "peak_allocated_gib",
+            "peak_reserved_gib",
+        ):
+            value = sample.get(field)
+            if not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                raise ValueError(f"worker sample {dataset_index} {field} is invalid")
+            row[field] = float(value)
+        rows.append(row)
+
+    grouped_tasks: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    grouped_suites: dict[str, list[dict[str, Any]]] = {}
+    for sample, sample_statistics in zip(
+        ordered_samples,
+        statistics,
+        strict=True,
+    ):
+        grouped_tasks.setdefault(
+            (str(sample["suite"]), str(sample["task"])), []
+        ).append(sample_statistics)
+        grouped_suites.setdefault(str(sample["suite"]), []).append(sample_statistics)
+    task_summaries = {
+        f"{suite}/{task}": summarize_statistics(values)
+        for (suite, task), values in grouped_tasks.items()
+    }
+    suite_summaries = {
+        suite: summarize_statistics(values)
+        for suite, values in grouped_suites.items()
+    }
+    pooled = summarize_statistics(statistics)
+    summary = {
+        "pooled_overall": pooled,
+        "macro_task": _macro_task_scalars(list(task_summaries.values())),
+        "by_suite": suite_summaries,
+        "by_task": task_summaries,
+        "by_horizon": pooled["by_horizon"],
+        "by_dimension": pooled["by_dimension"],
+    }
+    return {
+        "samples": ordered_samples,
+        "rows": rows,
+        "summary": summary,
+    }
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(f".{path.name}.tmp.{uuid.uuid4().hex}")
+    try:
+        temporary.write_text(text, encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _contract_text(contract: dict[str, Any]) -> str:
+    lines = []
+    for key, value in contract.items():
+        if "\n" in str(key) or "\n" in str(value):
+            raise ValueError("evaluation contract keys and values must be one line")
+        if isinstance(value, bool):
+            value = str(value).lower()
+        lines.append(f"{key}={value}")
+    return "\n".join(lines) + "\n"
+
+
+def write_evaluation_outputs(
+    output_dir: str | Path,
+    *,
+    merged: dict[str, Any],
+    report_metadata: dict[str, Any],
+    contract: dict[str, Any],
+) -> None:
+    """Atomically write the final strict report, sample CSV, and contract."""
+
+    required_metadata = (
+        "formal",
+        "formal_blockers",
+        "provenance",
+        "contract",
+        "checkpoint",
+        "dataset",
+        "condition_cache",
+        "runtime",
+    )
+    if any(key not in report_metadata for key in required_metadata):
+        raise ValueError("report metadata is incomplete")
+    report = {
+        "schema_version": 1,
+        "evaluation": "h3-offline-action-chunk-v1",
+        **report_metadata,
+        "summary": merged["summary"],
+    }
+    try:
+        report_text = json.dumps(
+            report,
+            indent=2,
+            sort_keys=True,
+            allow_nan=False,
+        ) + "\n"
+    except (TypeError, ValueError) as error:
+        raise ValueError("evaluation report is not strict JSON") from error
+
+    rows = []
+    mode = report_metadata["contract"].get("mode")
+    checkpoint_step = report_metadata["checkpoint"].get("step")
+    for value in merged["rows"]:
+        rows.append(
+            {
+                "mode": mode,
+                "checkpoint_step": checkpoint_step,
+                **value,
+            }
+        )
+    fieldnames = (
+        list(rows[0])
+        if rows
+        else ["mode", "checkpoint_step", "dataset_index", "suite", "task"]
+    )
+    csv_buffer = io.StringIO(newline="")
+    writer = csv.DictWriter(csv_buffer, fieldnames=fieldnames)
+    writer.writeheader()
+    writer.writerows(rows)
+    contract_text = _contract_text(contract)
+
+    output_dir = Path(output_dir).expanduser()
+    _atomic_write_text(output_dir / "EVAL_CONTRACT.txt", contract_text)
+    _atomic_write_text(output_dir / "rows.csv", csv_buffer.getvalue())
+    _atomic_write_text(output_dir / "report.json", report_text)
