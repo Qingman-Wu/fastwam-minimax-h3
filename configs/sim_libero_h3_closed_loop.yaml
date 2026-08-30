@@ -1,0 +1,39 @@
+# @package _global_
+
+defaults:
+  - sim_libero
+  - override /task: libero_h3_uncond_2cam224_1e-4
+  - _self_
+
+# One worker sees exactly two physical GPUs. CUDA remaps them to these local IDs.
+model:
+  load_text_encoder: true
+  load_vae: true
+  text_encoder_device: cuda:0
+  skip_dit_load_from_pretrain: true
+  action_dit_pretrained_path: null
+
+EVALUATION:
+  device: cuda:1
+  num_trials: 50
+  num_steps_wait: 30
+  replan_steps: 10
+  binarize_gripper: true
+  use_action_ensembler: false
+  visualize_future_video: false
+  action_horizon: 32
+  expected_checkpoint_sha256: 74e7a44d09c70837e7bbafb331640a13d5864d75b76c92cb007fe969a27f92d5
+  expected_dataset_stats_sha256: d0f5f91129133c49e1fc3bcf3dc4edbf72e34af6704cb6cb152bc04de8362286
+
+MULTIRUN:
+  task_suite_names:
+    - libero_spatial
+    - libero_object
+    - libero_goal
+    - libero_10
+  tasks_per_suite: 10
+  gpu_pairs:
+    - [0, 1]
+    - [2, 3]
+    - [4, 5]
+    - [6, 7]
