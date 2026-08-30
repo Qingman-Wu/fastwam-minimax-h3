@@ -3,6 +3,7 @@ import yaml
 from pathlib import Path
 
 from experiments.libero.eval_runtime_utils import (
+    atomic_write_json,
     prepare_model_for_eval,
     validate_h3_local_device_mapping,
 )
@@ -65,3 +66,15 @@ def test_h3_closed_loop_config_freezes_the_approved_device_and_action_protocol()
     assert config["EVALUATION"]["replan_steps"] == 10
     assert config["EVALUATION"]["num_steps_wait"] == 30
     assert config["EVALUATION"]["binarize_gripper"] is True
+
+
+def test_atomic_write_json_publishes_only_a_complete_result(tmp_path: Path):
+    output = tmp_path / "suite" / "task3_results.json"
+
+    atomic_write_json(output, {"successes": 2, "episodes": [0, 1, 2]})
+
+    assert yaml.safe_load(output.read_text(encoding="utf-8")) == {
+        "successes": 2,
+        "episodes": [0, 1, 2],
+    }
+    assert list(output.parent.glob("*.tmp")) == []

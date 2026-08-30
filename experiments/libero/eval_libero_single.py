@@ -4,6 +4,7 @@ import logging
 import os
 import sys
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
@@ -42,7 +43,8 @@ from fastwam.datasets.lerobot.robot_video_dataset import DEFAULT_PROMPT
 from libero.libero import benchmark
 from action_ensembler import ActionEnsembler
 
-from experiments.libero.eval_runtime_utils import prepare_model_for_eval
+from experiments.libero.eval_runtime_utils import atomic_write_json, prepare_model_for_eval
+from experiments.libero.h3_eval_contract import verify_artifact
 
 OmegaConf.register_new_resolver("eval", eval)
 OmegaConf.register_new_resolver("max", lambda x: max(x))
@@ -60,6 +62,19 @@ class NumpyEncoder(json.JSONEncoder):
         if isinstance(obj, np.ndarray):
             return obj.tolist()
         return super().default(obj)
+
+
+@dataclass(frozen=True)
+class EvalRuntime:
+    model: torch.nn.Module
+    processor: FastWAMProcessor
+    action_horizon: int
+    input_w: int
+    input_h: int
+    model_device: str
+    dataset_stats_path: Path
+    checkpoint_path: Path
+    model_load_duration: float
 
 
 def _normalize_mixed_precision(mixed_precision: str) -> str:
@@ -677,115 +692,167 @@ def run_single_task(
     return results
 
 
-@hydra.main(version_base="1.3", config_path="../../configs", config_name="sim_libero.yaml")
-def eval_single_process(cfg: DictConfig):
-    start_time = time.time()
+def load_eval_runtime(cfg: DictConfig) -> EvalRuntime:
+    """Load the policy and normalization state once for one long-lived worker."""
+
+    load_started = time.time()
     partial_state = PartialState()
     partial_state.config = cfg
-
     if cfg.get("seed") is not None:
         set_global_seed(int(cfg.seed), get_worker_init_fn=False)
-
     if cfg.ckpt is None:
         raise ValueError("cfg.ckpt must not be None.")
     _validate_visualize_future_video_cfg(cfg)
+    if int(cfg.EVALUATION.get("env_num", 1)) != 1:
+        raise ValueError("H3 closed-loop evaluation supports exactly one env per worker")
 
-    env_num = int(cfg.EVALUATION.get("env_num", 1))
-    if env_num != 1:
-        raise ValueError(
-            "Only env_num=1 is supported in eval_libero_single.py. "
-            "Use run_libero_manager/run_libero_parallel_test.sh for multi-GPU task parallelism."
-        )
+    checkpoint_path = Path(
+        os.path.expanduser(os.path.expandvars(str(cfg.ckpt)))
+    ).resolve()
+    dataset_stats_path = _resolve_dataset_stats_path(cfg)
+    expected_checkpoint_sha = cfg.EVALUATION.get("expected_checkpoint_sha256")
+    expected_stats_sha = cfg.EVALUATION.get("expected_dataset_stats_sha256")
+    if expected_checkpoint_sha:
+        verify_artifact(checkpoint_path, str(expected_checkpoint_sha), "checkpoint")
+    if expected_stats_sha:
+        verify_artifact(dataset_stats_path, str(expected_stats_sha), "dataset stats")
 
     model_device = _resolve_eval_device(cfg)
     model_dtype = _mixed_precision_to_model_dtype(cfg.get("mixed_precision", "bf16"))
     model = instantiate(cfg.model, model_dtype=model_dtype, device=model_device)
-    _load_model_checkpoint(model, str(cfg.ckpt))
+    _load_model_checkpoint(model, str(checkpoint_path))
     model = prepare_model_for_eval(model)
 
-    dataset_stats_path = _resolve_dataset_stats_path(cfg)
     dataset_stats = load_dataset_stats_from_json(str(dataset_stats_path))
     processor: FastWAMProcessor = instantiate(cfg.data.train.processor).eval()
     processor.set_normalizer_from_stats(dataset_stats)
     logging.info("Using dataset stats: %s", dataset_stats_path)
 
-    action_horizon_cfg = cfg.EVALUATION.get("action_horizon", None)
-    if action_horizon_cfg is None:
-        action_horizon = int(cfg.data.train.num_frames) - 1
-    else:
-        action_horizon = int(action_horizon_cfg)
+    action_horizon_cfg = cfg.EVALUATION.get("action_horizon")
+    action_horizon = (
+        int(cfg.data.train.num_frames) - 1
+        if action_horizon_cfg is None
+        else int(action_horizon_cfg)
+    )
     if action_horizon <= 0:
         raise ValueError(f"EVALUATION.action_horizon must be positive, got {action_horizon}")
-
     video_size = cfg.data.train.get("video_size", [224, 224])
     if len(video_size) != 2:
         raise ValueError(f"data.train.video_size must be [H, W], got {video_size}")
-    input_h = int(video_size[0])
-    input_w = int(video_size[1])
-    concat_multi_camera = cfg.data.train.get("concat_multi_camera", None)
-    shape_meta_images = [meta["shape"] for meta in processor.shape_meta["images"]]
+    return EvalRuntime(
+        model=model,
+        processor=processor,
+        action_horizon=action_horizon,
+        input_w=int(video_size[1]),
+        input_h=int(video_size[0]),
+        model_device=model_device,
+        dataset_stats_path=dataset_stats_path,
+        checkpoint_path=checkpoint_path,
+        model_load_duration=time.time() - load_started,
+    )
 
-    local_log_dir = Path(cfg.EVALUATION.output_dir)
-    local_log_dir.mkdir(parents=True, exist_ok=True)
-    video_dir = local_log_dir / cfg.EVALUATION.task_suite_name / "videos"
+
+def evaluate_libero_task(
+    runtime: EvalRuntime,
+    cfg: DictConfig,
+    suite: str,
+    task_id: int,
+    physical_pair: tuple[int, int] | None,
+    *,
+    output_file: Path | None = None,
+) -> Path:
+    """Evaluate one official LIBERO task without reloading the policy."""
+
+    task_started = time.time()
+    OmegaConf.update(cfg, "EVALUATION.task_suite_name", str(suite), merge=False)
+    OmegaConf.update(cfg, "EVALUATION.task_id", int(task_id), merge=False)
+    local_log_dir = Path(str(cfg.EVALUATION.output_dir)).expanduser()
+    video_dir = local_log_dir / suite / "videos"
     video_dir.mkdir(parents=True, exist_ok=True)
-    predicted_video_dir = local_log_dir / cfg.EVALUATION.task_suite_name / "predicted_videos"
+    predicted_video_dir = local_log_dir / suite / "predicted_videos"
     if bool(cfg.EVALUATION.get("visualize_future_video", False)):
         predicted_video_dir.mkdir(parents=True, exist_ok=True)
 
     benchmark_dict = benchmark.get_benchmark_dict()
-    task_suite = benchmark_dict[cfg.EVALUATION.task_suite_name]()
-    task = task_suite.get_task(cfg.EVALUATION.task_id)
-    initial_states = task_suite.get_task_init_states(cfg.EVALUATION.task_id)
+    task_suite = benchmark_dict[suite]()
+    task = task_suite.get_task(task_id)
+    initial_states = list(task_suite.get_task_init_states(task_id))
+    trials = int(cfg.EVALUATION.num_trials)
+    while len(initial_states) < trials:
+        initial_states.extend(initial_states[: trials - len(initial_states)])
 
-    while len(initial_states) < int(cfg.EVALUATION.num_trials):
-        initial_states.extend(initial_states[: (int(cfg.EVALUATION.num_trials) - len(initial_states))])
-
+    physical_qwen_gpu = None if physical_pair is None else int(physical_pair[0])
+    physical_h3_gpu = int(cfg.gpu_id) if physical_pair is None else int(physical_pair[1])
     results = {
-        "task_suite": cfg.EVALUATION.task_suite_name,
-        "task_id": cfg.EVALUATION.task_id,
+        "task_suite": suite,
+        "task_id": int(task_id),
         "task_description": None,
         "successes": 0,
-        "total_episodes": int(cfg.EVALUATION.num_trials),
-        "gpu_id": int(cfg.gpu_id),
+        "total_episodes": trials,
+        "gpu_id": physical_h3_gpu,
+        "physical_gpu_pair": (
+            None if physical_pair is None else [physical_qwen_gpu, physical_h3_gpu]
+        ),
+        "local_device_mapping": {
+            "qwen": str(cfg.model.get("text_encoder_device")),
+            "h3": runtime.model_device,
+        },
+        "checkpoint_path": str(runtime.checkpoint_path),
+        "checkpoint_sha256": cfg.EVALUATION.get("expected_checkpoint_sha256"),
+        "dataset_stats_path": str(runtime.dataset_stats_path),
+        "dataset_stats_sha256": cfg.EVALUATION.get("expected_dataset_stats_sha256"),
+        "model_load_duration": runtime.model_load_duration,
         "success_episodes": [],
         "failure_episodes": [],
         "start_time": time.strftime("%Y-%m-%d %H:%M:%S"),
         "duration": 0,
     }
-
-    logging.info("Running LIBERO evaluation with env_num=1")
+    logging.info("Running %s task %s with env_num=1", suite, task_id)
     task_results = run_single_task(
         task=task,
         initial_states=initial_states,
-        model=model,
-        processor=processor,
+        model=runtime.model,
+        processor=runtime.processor,
         cfg=cfg,
         video_dir=video_dir,
         predicted_video_dir=predicted_video_dir,
-        action_horizon=action_horizon,
-        input_w=input_w,
-        input_h=input_h,
-        model_device=model_device,
+        action_horizon=runtime.action_horizon,
+        input_w=runtime.input_w,
+        input_h=runtime.input_h,
+        model_device=runtime.model_device,
     )
     results.update(task_results)
+    results["duration"] = time.time() - task_started
+    if output_file is None:
+        output_file = local_log_dir / suite / f"task{int(task_id)}_results.json"
+    atomic_write_json(output_file, results, encoder_cls=NumpyEncoder)
 
-    results["duration"] = time.time() - start_time
-    output_dir = Path(cfg.EVALUATION.output_dir) / cfg.EVALUATION.task_suite_name
-    output_dir.mkdir(parents=True, exist_ok=True)
-    output_file = output_dir / f"gpu{cfg.gpu_id}_task{cfg.EVALUATION.task_id}_results.json"
-
-    with open(output_file, "w", encoding="utf-8") as f:
-        json.dump(results, f, indent=4, cls=NumpyEncoder)
-
-    print(
-        f"Task {cfg.EVALUATION.task_id} completed: "
-        f"{results['successes']}/{cfg.EVALUATION.num_trials} successes"
-    )
+    print(f"{suite} task {task_id}: {results['successes']}/{trials} successes")
     if results.get("future_video_psnr_mean") is not None:
-        print(f"Task {cfg.EVALUATION.task_id} future-video PSNR mean: {results['future_video_psnr_mean']:.4f}")
+        print(f"Task {task_id} future-video PSNR mean: {results['future_video_psnr_mean']:.4f}")
     print(f"Time taken: {results['duration']:.2f} seconds")
-    return results
+    return Path(output_file)
+
+
+@hydra.main(version_base="1.3", config_path="../../configs", config_name="sim_libero.yaml")
+def eval_single_process(cfg: DictConfig):
+    runtime = load_eval_runtime(cfg)
+    suite = str(cfg.EVALUATION.task_suite_name)
+    task_id = int(cfg.EVALUATION.task_id)
+    legacy_output = (
+        Path(str(cfg.EVALUATION.output_dir))
+        / suite
+        / f"gpu{cfg.gpu_id}_task{task_id}_results.json"
+    )
+    output_file = evaluate_libero_task(
+        runtime,
+        cfg,
+        suite,
+        task_id,
+        physical_pair=None,
+        output_file=legacy_output,
+    )
+    return json.loads(output_file.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
