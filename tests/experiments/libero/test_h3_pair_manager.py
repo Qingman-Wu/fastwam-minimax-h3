@@ -123,9 +123,17 @@ def test_formal_protocol_rejects_policy_changing_inference_overrides():
             "negative_prompt": "",
             "rand_device": "cpu",
             "tiled": False,
+            "device": "cuda:1",
+            "expected_checkpoint_sha256": "74e7a44d09c70837e7bbafb331640a13d5864d75b76c92cb007fe969a27f92d5",
+            "expected_dataset_stats_sha256": "d0f5f91129133c49e1fc3bcf3dc4edbf72e34af6704cb6cb152bc04de8362286",
         },
         "MULTIRUN": {"tasks_per_suite": 10},
         "data": {"train": {"num_frames": 33, "action_video_freq_ratio": 8}},
+        "model": {
+            "load_text_encoder": True,
+            "load_vae": True,
+            "text_encoder_device": "cuda:0",
+        },
     }
     _validate_protocol(OmegaConf.create(base), SUITES, ((0, 1), (2, 3), (4, 5), (6, 7)))
 
@@ -133,6 +141,12 @@ def test_formal_protocol_rejects_policy_changing_inference_overrides():
         ("EVALUATION.use_action_ensembler", True),
         ("EVALUATION.num_inference_steps", 2),
         ("EVALUATION.text_cfg_scale", 2.0),
+        ("EVALUATION.expected_checkpoint_sha256", "0" * 64),
+        ("EVALUATION.expected_dataset_stats_sha256", "1" * 64),
+        ("EVALUATION.device", "cuda:0"),
+        ("model.load_text_encoder", False),
+        ("model.load_vae", False),
+        ("model.text_encoder_device", "cuda:1"),
         ("data.train.num_frames", 50),
     ):
         changed = OmegaConf.create(base)

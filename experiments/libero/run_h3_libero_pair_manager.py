@@ -33,6 +33,12 @@ FORMAL_SUITES = (
     "libero_10",
 )
 FORMAL_GPU_PAIRS = ((0, 1), (2, 3), (4, 5), (6, 7))
+FORMAL_CHECKPOINT_SHA256 = (
+    "74e7a44d09c70837e7bbafb331640a13d5864d75b76c92cb007fe969a27f92d5"
+)
+FORMAL_DATASET_STATS_SHA256 = (
+    "d0f5f91129133c49e1fc3bcf3dc4edbf72e34af6704cb6cb152bc04de8362286"
+)
 
 
 def build_task_list(
@@ -193,6 +199,14 @@ def _validate_protocol(cfg: DictConfig, suites: tuple[str, ...], pairs: tuple[tu
             "tiled": bool(cfg.EVALUATION.tiled),
             "num_frames": int(cfg.data.train.num_frames),
             "action_video_freq_ratio": int(cfg.data.train.action_video_freq_ratio),
+            "checkpoint_sha256": str(cfg.EVALUATION.expected_checkpoint_sha256),
+            "dataset_stats_sha256": str(
+                cfg.EVALUATION.expected_dataset_stats_sha256
+            ),
+            "load_text_encoder": bool(cfg.model.load_text_encoder),
+            "load_vae": bool(cfg.model.load_vae),
+            "text_encoder_device": str(cfg.model.text_encoder_device),
+            "model_device": str(cfg.EVALUATION.device),
         }
         expected = {
             "suites": FORMAL_SUITES,
@@ -213,6 +227,12 @@ def _validate_protocol(cfg: DictConfig, suites: tuple[str, ...], pairs: tuple[tu
             "tiled": False,
             "num_frames": 33,
             "action_video_freq_ratio": 8,
+            "checkpoint_sha256": FORMAL_CHECKPOINT_SHA256,
+            "dataset_stats_sha256": FORMAL_DATASET_STATS_SHA256,
+            "load_text_encoder": True,
+            "load_vae": True,
+            "text_encoder_device": "cuda:0",
+            "model_device": "cuda:1",
         }
         if observed != expected:
             raise ValueError(f"formal protocol mismatch: expected {expected}, got {observed}")
