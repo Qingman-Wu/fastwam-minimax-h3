@@ -28,6 +28,46 @@ def atomic_write_json(
     temporary.replace(path)
 
 
+def select_official_initial_states(states: Any, *, trials: int) -> list[Any]:
+    trials = int(trials)
+    if trials <= 0:
+        raise ValueError("trials must be positive")
+    available = list(states)
+    if len(available) < trials:
+        raise ValueError(
+            f"LIBERO returned {len(available)} official init states, "
+            f"but {trials} distinct states are required"
+        )
+    return available[:trials]
+
+
+def build_task_protocol(cfg: Any, suite: str) -> dict[str, Any]:
+    max_steps_by_suite = {
+        "libero_spatial": 400,
+        "libero_object": 400,
+        "libero_goal": 400,
+        "libero_10": 700,
+        "libero_90": 700,
+    }
+    if suite not in max_steps_by_suite:
+        raise ValueError(f"Unknown LIBERO suite: {suite}")
+    num_frames = int(cfg.data.train.num_frames)
+    action_video_freq_ratio = int(cfg.data.train.action_video_freq_ratio)
+    return {
+        "seed": None if cfg.get("seed") is None else int(cfg.seed),
+        "num_steps_wait": int(cfg.EVALUATION.num_steps_wait),
+        "replan_steps": int(cfg.EVALUATION.replan_steps),
+        "max_steps": max_steps_by_suite[suite],
+        "action_horizon": int(cfg.EVALUATION.action_horizon),
+        "num_inference_steps": int(cfg.EVALUATION.num_inference_steps),
+        "binarize_gripper": bool(cfg.EVALUATION.binarize_gripper),
+        "use_action_ensembler": bool(cfg.EVALUATION.use_action_ensembler),
+        "num_video_frames": (
+            (num_frames - 1) // action_video_freq_ratio + 1
+        ),
+    }
+
+
 def validate_h3_local_device_mapping(
     text_encoder_device: str,
     model_device: str,

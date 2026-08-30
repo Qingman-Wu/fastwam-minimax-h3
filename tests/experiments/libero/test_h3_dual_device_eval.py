@@ -1,10 +1,13 @@
 import torch
 import yaml
 from pathlib import Path
+from omegaconf import OmegaConf
 
 from experiments.libero.eval_runtime_utils import (
     atomic_write_json,
+    build_task_protocol,
     prepare_model_for_eval,
+    select_official_initial_states,
     validate_h3_local_device_mapping,
 )
 
@@ -78,3 +81,48 @@ def test_atomic_write_json_publishes_only_a_complete_result(tmp_path: Path):
         "episodes": [0, 1, 2],
     }
     assert list(output.parent.glob("*.tmp")) == []
+
+
+def test_select_official_initial_states_never_repeats_missing_states():
+    states = ["state-0", "state-1", "state-2"]
+
+    assert select_official_initial_states(states, trials=2) == ["state-0", "state-1"]
+
+    for insufficient in ([], ["state-0"]):
+        try:
+            select_official_initial_states(insufficient, trials=2)
+        except ValueError as error:
+            assert "official init states" in str(error)
+        else:
+            raise AssertionError("insufficient official init states were repeated")
+
+
+def test_build_task_protocol_records_the_executed_closed_loop_settings():
+    config = OmegaConf.create(
+        {
+            "seed": 42,
+            "EVALUATION": {
+                "num_steps_wait": 30,
+                "replan_steps": 10,
+                "action_horizon": 32,
+                "num_inference_steps": 10,
+                "binarize_gripper": True,
+                "use_action_ensembler": False,
+            },
+            "data": {
+                "train": {"num_frames": 33, "action_video_freq_ratio": 8}
+            },
+        }
+    )
+
+    assert build_task_protocol(config, "libero_10") == {
+        "seed": 42,
+        "num_steps_wait": 30,
+        "replan_steps": 10,
+        "max_steps": 700,
+        "action_horizon": 32,
+        "num_inference_steps": 10,
+        "binarize_gripper": True,
+        "use_action_ensembler": False,
+        "num_video_frames": 5,
+    }

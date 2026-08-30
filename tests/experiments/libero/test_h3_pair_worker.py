@@ -6,6 +6,7 @@ from omegaconf import OmegaConf
 
 from experiments.libero.eval_h3_libero_pair_worker import (
     load_assignment,
+    load_manager_config_for_worker,
     result_path_for_task,
     run_assignment,
     validate_visible_pair,
@@ -21,6 +22,7 @@ def _config(output_dir: Path):
                 "device": "cuda:1",
             },
             "model": {"text_encoder_device": "cuda:0"},
+            "WORKER": {"run_contract_sha256": "contract-a"},
         }
     )
 
@@ -33,6 +35,7 @@ def _result_payload(suite: str, task_id: int) -> dict:
         "successes": 1,
         "success_episodes": [0],
         "failure_episodes": [1, 2],
+        "run_contract_sha256": "contract-a",
     }
 
 
@@ -61,6 +64,44 @@ def test_validate_visible_pair_requires_exactly_the_assigned_two_devices():
     for visible in (None, "2", "2,3,4", "0,1"):
         with pytest.raises(ValueError, match="CUDA_VISIBLE_DEVICES"):
             validate_visible_pair(visible, (2, 3))
+
+
+def test_worker_uses_the_managers_exact_resolved_inference_config(tmp_path: Path):
+    manager_config = OmegaConf.create(
+        {
+            "EVALUATION": {"num_inference_steps": 2, "device": "cuda:1"},
+            "model": {"text_encoder_device": "cuda:0"},
+            "WORKER": {
+                "manager_config_path": None,
+                "assignment_path": None,
+                "physical_qwen_gpu": None,
+                "physical_h3_gpu": None,
+                "run_contract_sha256": None,
+            },
+        }
+    )
+    manager_path = tmp_path / "resolved_config.yaml"
+    OmegaConf.save(manager_config, manager_path)
+    cli_config = OmegaConf.create(
+        {
+            "EVALUATION": {"num_inference_steps": 10},
+            "WORKER": {
+                "manager_config_path": str(manager_path),
+                "assignment_path": "/tmp/pair.json",
+                "physical_qwen_gpu": 2,
+                "physical_h3_gpu": 3,
+                "run_contract_sha256": "contract-a",
+            },
+        }
+    )
+
+    loaded = load_manager_config_for_worker(cli_config)
+
+    assert loaded.EVALUATION.num_inference_steps == 2
+    assert loaded.WORKER.assignment_path == "/tmp/pair.json"
+    assert loaded.WORKER.physical_qwen_gpu == 2
+    assert loaded.WORKER.physical_h3_gpu == 3
+    assert loaded.WORKER.run_contract_sha256 == "contract-a"
 
 def test_run_assignment_loads_runtime_once_for_multiple_tasks(tmp_path: Path):
     assignment = tmp_path / "assignment.json"
@@ -137,3 +178,35 @@ def test_run_assignment_skips_a_complete_result_without_loading_models(tmp_path:
     )
 
     assert paths == [result_path]
+
+
+def test_run_assignment_reruns_a_result_from_another_contract(tmp_path: Path):
+    assignment = tmp_path / "assignment.json"
+    assignment.write_text(
+        json.dumps([{"suite": "libero_goal", "task_id": 4}]), encoding="utf-8"
+    )
+    cfg = _config(tmp_path / "results")
+    result_path = result_path_for_task(Path(cfg.EVALUATION.output_dir), "libero_goal", 4)
+    result_path.parent.mkdir(parents=True)
+    stale = _result_payload("libero_goal", 4)
+    stale["run_contract_sha256"] = "contract-old"
+    result_path.write_text(json.dumps(stale), encoding="utf-8")
+    runtime = object()
+    evaluated = []
+
+    def task_evaluator(_runtime, _cfg, suite, task_id, _pair):
+        evaluated.append((suite, task_id))
+        result_path.write_text(
+            json.dumps(_result_payload(suite, task_id)), encoding="utf-8"
+        )
+        return result_path
+
+    run_assignment(
+        cfg,
+        assignment,
+        physical_pair=(0, 1),
+        runtime_loader=lambda _cfg: runtime,
+        task_evaluator=task_evaluator,
+    )
+
+    assert evaluated == [("libero_goal", 4)]

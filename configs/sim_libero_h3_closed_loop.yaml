@@ -40,6 +40,8 @@ MULTIRUN:
     - [6, 7]
 
 WORKER:
+  manager_config_path: null
   assignment_path: null
   physical_qwen_gpu: null
   physical_h3_gpu: null
+  run_contract_sha256: null

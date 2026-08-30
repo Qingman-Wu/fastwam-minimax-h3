@@ -1,7 +1,12 @@
 import json
 from pathlib import Path
 
+import pytest
+from omegaconf import OmegaConf
+
 from experiments.libero.run_h3_libero_pair_manager import (
+    _write_or_validate_contract,
+    _validate_protocol,
     build_task_list,
     build_worker_command,
     distribute_tasks,
@@ -25,6 +30,7 @@ def _complete_payload(suite: str, task_id: int) -> dict:
         "successes": 1,
         "success_episodes": [0],
         "failure_episodes": [1, 2],
+        "run_contract_sha256": "contract-a",
     }
 
 
@@ -49,6 +55,8 @@ def test_worker_command_maps_physical_pair_to_local_qwen_zero_h3_one(tmp_path: P
         checkpoint_path=Path("/checkpoints/step_010000.pt"),
         dataset_stats_path=Path("/checkpoints/dataset_stats.json"),
         output_dir=tmp_path / "results",
+        manager_config_path=tmp_path / "results" / "resolved_config.yaml",
+        run_contract_sha256="contract-a",
     )
 
     assert env["CUDA_VISIBLE_DEVICES"] == "2,3"
@@ -60,6 +68,11 @@ def test_worker_command_maps_physical_pair_to_local_qwen_zero_h3_one(tmp_path: P
     assert "EVALUATION.device=cuda:1" in command
     assert "WORKER.physical_qwen_gpu=2" in command
     assert "WORKER.physical_h3_gpu=3" in command
+    assert (
+        f"WORKER.manager_config_path={tmp_path / 'results' / 'resolved_config.yaml'}"
+        in command
+    )
+    assert "WORKER.run_contract_sha256=contract-a" in command
 
 
 def test_filter_pending_tasks_skips_only_valid_complete_results(tmp_path: Path):
@@ -75,7 +88,58 @@ def test_filter_pending_tasks_skips_only_valid_complete_results(tmp_path: Path):
         tasks,
         output_dir=tmp_path,
         expected_trials=3,
+        expected_contract_sha256="contract-a",
     )
 
     assert pending == [("libero_spatial", 1)]
     assert complete == [suite_dir / "task0_results.json"]
+
+
+def test_new_run_contract_refuses_to_claim_a_nonempty_output_directory(tmp_path: Path):
+    (tmp_path / "old-result.json").write_text("{}", encoding="utf-8")
+
+    try:
+        _write_or_validate_contract(tmp_path / "run_contract.json", {"seed": 42})
+    except ValueError as error:
+        assert "non-empty" in str(error)
+    else:
+        raise AssertionError("a new contract claimed an existing output directory")
+
+
+def test_formal_protocol_rejects_policy_changing_inference_overrides():
+    base = {
+        "EVALUATION": {
+            "mode": "formal",
+            "num_trials": 50,
+            "num_steps_wait": 30,
+            "replan_steps": 10,
+            "action_horizon": 32,
+            "binarize_gripper": True,
+            "use_action_ensembler": False,
+            "visualize_future_video": False,
+            "num_inference_steps": 10,
+            "sigma_shift": None,
+            "text_cfg_scale": 1.0,
+            "negative_prompt": "",
+            "rand_device": "cpu",
+            "tiled": False,
+        },
+        "MULTIRUN": {"tasks_per_suite": 10},
+        "data": {"train": {"num_frames": 33, "action_video_freq_ratio": 8}},
+    }
+    _validate_protocol(OmegaConf.create(base), SUITES, ((0, 1), (2, 3), (4, 5), (6, 7)))
+
+    for dotted_key, changed_value in (
+        ("EVALUATION.use_action_ensembler", True),
+        ("EVALUATION.num_inference_steps", 2),
+        ("EVALUATION.text_cfg_scale", 2.0),
+        ("data.train.num_frames", 50),
+    ):
+        changed = OmegaConf.create(base)
+        OmegaConf.update(changed, dotted_key, changed_value)
+        with pytest.raises(ValueError, match="formal protocol mismatch"):
+            _validate_protocol(
+                changed,
+                SUITES,
+                ((0, 1), (2, 3), (4, 5), (6, 7)),
+            )

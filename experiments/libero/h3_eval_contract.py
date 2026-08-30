@@ -9,6 +9,16 @@ from pathlib import Path
 from typing import Any
 
 
+def contract_sha256(contract: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        contract,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
 def sha256_file(path: Path, *, chunk_size: int = 8 * 1024 * 1024) -> str:
     path = Path(path)
     if not path.is_file():
@@ -45,6 +55,7 @@ def validate_task_result(
     suite: str,
     task_id: int,
     expected_trials: int,
+    expected_contract_sha256: str | None = None,
 ) -> None:
     if not isinstance(payload, dict):
         raise ValueError("task result must be a JSON object")
@@ -62,6 +73,13 @@ def validate_task_result(
         raise ValueError(
             f"task result trial count mismatch: expected {expected_trials}, got {total}"
         )
+    if expected_contract_sha256 is not None:
+        observed_contract = payload.get("run_contract_sha256")
+        if observed_contract != expected_contract_sha256:
+            raise ValueError(
+                "task result run contract mismatch: "
+                f"expected {expected_contract_sha256}, got {observed_contract}"
+            )
     success_episodes = payload.get("success_episodes")
     failure_episodes = payload.get("failure_episodes")
     if not isinstance(success_episodes, list) or not isinstance(failure_episodes, list):
@@ -88,6 +106,7 @@ def build_formal_summary(
     suites: Sequence[str],
     tasks_per_suite: int,
     trials_per_task: int,
+    expected_contract_sha256: str | None = None,
 ) -> dict[str, Any]:
     suite_names = tuple(str(suite) for suite in suites)
     expected = {
@@ -118,6 +137,7 @@ def build_formal_summary(
             suite=suite,
             task_id=task_id,
             expected_trials=int(trials_per_task),
+            expected_contract_sha256=expected_contract_sha256,
         )
         results[key] = payload
 

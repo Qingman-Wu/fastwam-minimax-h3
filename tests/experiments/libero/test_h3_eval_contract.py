@@ -5,6 +5,7 @@ import pytest
 
 from experiments.libero.h3_eval_contract import (
     build_formal_summary,
+    contract_sha256,
     sha256_file,
     validate_task_result,
     verify_artifact,
@@ -19,6 +20,7 @@ def _task_payload(suite: str, task_id: int, successes: int, trials: int = 3) -> 
         "successes": successes,
         "success_episodes": list(range(successes)),
         "failure_episodes": list(range(successes, trials)),
+        "run_contract_sha256": "contract-a",
     }
 
 
@@ -40,6 +42,13 @@ def test_verify_artifact_accepts_the_exact_digest_and_rejects_a_mismatch(tmp_pat
         verify_artifact(artifact, "0" * 64, "checkpoint")
 
 
+def test_contract_sha256_is_canonical_across_mapping_order():
+    expected = "d3626ac30a87e6f7a6428233b3c68299976865fa5508e4267c5415c76af7a772"
+
+    assert contract_sha256({"b": 1, "a": 2}) == expected
+    assert contract_sha256({"a": 2, "b": 1}) == expected
+
+
 def test_validate_task_result_rejects_an_incomplete_episode_partition():
     payload = _task_payload("libero_spatial", task_id=2, successes=1)
     payload["failure_episodes"] = [2]
@@ -50,6 +59,19 @@ def test_validate_task_result_rejects_an_incomplete_episode_partition():
             suite="libero_spatial",
             task_id=2,
             expected_trials=3,
+        )
+
+
+def test_validate_task_result_rejects_a_different_run_contract():
+    payload = _task_payload("libero_spatial", task_id=2, successes=1)
+
+    with pytest.raises(ValueError, match="run contract"):
+        validate_task_result(
+            payload,
+            suite="libero_spatial",
+            task_id=2,
+            expected_trials=3,
+            expected_contract_sha256="contract-b",
         )
 
 
@@ -79,6 +101,7 @@ def test_build_formal_summary_uses_exact_task_suite_and_overall_counts(tmp_path:
         suites=suites,
         tasks_per_suite=2,
         trials_per_task=3,
+        expected_contract_sha256="contract-a",
     )
 
     assert summary["completeness"] == {
@@ -128,4 +151,5 @@ def test_build_formal_summary_fails_closed_for_missing_or_duplicate_tasks(
             suites=("spatial",),
             tasks_per_suite=2,
             trials_per_task=3,
+            expected_contract_sha256="contract-a",
         )

@@ -43,7 +43,12 @@ from fastwam.datasets.lerobot.robot_video_dataset import DEFAULT_PROMPT
 from libero.libero import benchmark
 from action_ensembler import ActionEnsembler
 
-from experiments.libero.eval_runtime_utils import atomic_write_json, prepare_model_for_eval
+from experiments.libero.eval_runtime_utils import (
+    atomic_write_json,
+    build_task_protocol,
+    prepare_model_for_eval,
+    select_official_initial_states,
+)
 from experiments.libero.h3_eval_contract import verify_artifact
 
 OmegaConf.register_new_resolver("eval", eval)
@@ -613,6 +618,40 @@ def run_single_task(
     model_device: str,
 ) -> dict:
     env, task_description = get_libero_env(task, LIBERO_ENV_RESOLUTION, cfg.get("seed"))
+    try:
+        return _run_single_task_with_env(
+            env=env,
+            task_description=task_description,
+            initial_states=initial_states,
+            model=model,
+            processor=processor,
+            cfg=cfg,
+            video_dir=video_dir,
+            predicted_video_dir=predicted_video_dir,
+            action_horizon=action_horizon,
+            input_w=input_w,
+            input_h=input_h,
+            model_device=model_device,
+        )
+    finally:
+        env.close()
+
+
+def _run_single_task_with_env(
+    *,
+    env,
+    task_description: str,
+    initial_states,
+    model: torch.nn.Module,
+    processor: FastWAMProcessor,
+    cfg: DictConfig,
+    video_dir: Path,
+    predicted_video_dir: Path,
+    action_horizon: int,
+    input_w: int,
+    input_h: int,
+    model_device: str,
+) -> dict:
     visualize_future_video = bool(cfg.EVALUATION.get("visualize_future_video", False))
     results = {
         "successes": 0,
@@ -776,13 +815,17 @@ def evaluate_libero_task(
     benchmark_dict = benchmark.get_benchmark_dict()
     task_suite = benchmark_dict[suite]()
     task = task_suite.get_task(task_id)
-    initial_states = list(task_suite.get_task_init_states(task_id))
     trials = int(cfg.EVALUATION.num_trials)
-    while len(initial_states) < trials:
-        initial_states.extend(initial_states[: trials - len(initial_states)])
+    initial_states = select_official_initial_states(
+        task_suite.get_task_init_states(task_id), trials=trials
+    )
 
     physical_qwen_gpu = None if physical_pair is None else int(physical_pair[0])
     physical_h3_gpu = int(cfg.gpu_id) if physical_pair is None else int(physical_pair[1])
+    worker_cfg = cfg.get("WORKER")
+    run_contract_sha256 = (
+        None if worker_cfg is None else worker_cfg.get("run_contract_sha256")
+    )
     results = {
         "task_suite": suite,
         "task_id": int(task_id),
@@ -801,6 +844,8 @@ def evaluate_libero_task(
         "checkpoint_sha256": cfg.EVALUATION.get("expected_checkpoint_sha256"),
         "dataset_stats_path": str(runtime.dataset_stats_path),
         "dataset_stats_sha256": cfg.EVALUATION.get("expected_dataset_stats_sha256"),
+        "run_contract_sha256": run_contract_sha256,
+        "protocol": build_task_protocol(cfg, suite),
         "model_load_duration": runtime.model_load_duration,
         "success_episodes": [],
         "failure_episodes": [],

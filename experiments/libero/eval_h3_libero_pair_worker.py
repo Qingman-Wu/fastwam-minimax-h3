@@ -4,15 +4,32 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import hydra
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
+
+project_root = Path(__file__).resolve().parents[2]
+if str(project_root) not in sys.path:
+    sys.path.insert(0, str(project_root))
 
 from experiments.libero.eval_runtime_utils import validate_h3_local_device_mapping
 from experiments.libero.h3_eval_contract import validate_task_result
+
+
+def load_manager_config_for_worker(cli_cfg: DictConfig) -> DictConfig:
+    manager_config_path = Path(str(cli_cfg.WORKER.manager_config_path)).expanduser()
+    if not manager_config_path.is_file():
+        raise FileNotFoundError(
+            f"worker manager config does not exist: {manager_config_path}"
+        )
+    manager_cfg = OmegaConf.load(manager_config_path)
+    worker_values = OmegaConf.to_container(cli_cfg.WORKER, resolve=True)
+    OmegaConf.update(manager_cfg, "WORKER", worker_values, merge=False, force_add=True)
+    return manager_cfg
 
 
 def validate_visible_pair(
@@ -69,7 +86,13 @@ def result_path_for_task(output_dir: Path, suite: str, task_id: int) -> Path:
     return Path(output_dir) / suite / f"task{int(task_id)}_results.json"
 
 
-def _is_complete_result(path: Path, suite: str, task_id: int, trials: int) -> bool:
+def _is_complete_result(
+    path: Path,
+    suite: str,
+    task_id: int,
+    trials: int,
+    expected_contract_sha256: str,
+) -> bool:
     if not path.is_file():
         return False
     try:
@@ -79,6 +102,7 @@ def _is_complete_result(path: Path, suite: str, task_id: int, trials: int) -> bo
             suite=suite,
             task_id=task_id,
             expected_trials=trials,
+            expected_contract_sha256=expected_contract_sha256,
         )
     except (OSError, json.JSONDecodeError, ValueError) as error:
         print(f"Incomplete result will be rerun: {path}: {error}")
@@ -101,11 +125,18 @@ def run_assignment(
     tasks = load_assignment(Path(assignment_path))
     output_dir = Path(str(cfg.EVALUATION.output_dir)).expanduser()
     trials = int(cfg.EVALUATION.num_trials)
+    expected_contract_sha256 = str(cfg.WORKER.run_contract_sha256)
     completed: list[Path] = []
     pending: list[tuple[str, int]] = []
     for suite, task_id in tasks:
         result_path = result_path_for_task(output_dir, suite, task_id)
-        if _is_complete_result(result_path, suite, task_id, trials):
+        if _is_complete_result(
+            result_path,
+            suite,
+            task_id,
+            trials,
+            expected_contract_sha256,
+        ):
             completed.append(result_path)
         else:
             pending.append((suite, task_id))
@@ -133,6 +164,7 @@ def run_assignment(
             suite=suite,
             task_id=task_id,
             expected_trials=trials,
+            expected_contract_sha256=expected_contract_sha256,
         )
         completed.append(result_path)
     return completed
@@ -144,6 +176,7 @@ def run_assignment(
     config_name="sim_libero_h3_closed_loop.yaml",
 )
 def main(cfg: DictConfig) -> None:
+    cfg = load_manager_config_for_worker(cfg)
     assignment_path = Path(str(cfg.WORKER.assignment_path)).expanduser()
     physical_pair = (
         int(cfg.WORKER.physical_qwen_gpu),

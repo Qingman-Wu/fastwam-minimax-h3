@@ -13,9 +13,14 @@ from typing import Any
 import hydra
 from omegaconf import DictConfig, OmegaConf
 
+project_root = Path(__file__).resolve().parents[2]
+if str(project_root) not in sys.path:
+    sys.path.insert(0, str(project_root))
+
 from experiments.libero.eval_runtime_utils import atomic_write_json
 from experiments.libero.h3_eval_contract import (
     build_formal_summary,
+    contract_sha256,
     validate_task_result,
     verify_artifact,
 )
@@ -67,6 +72,7 @@ def filter_pending_tasks(
     *,
     output_dir: Path,
     expected_trials: int,
+    expected_contract_sha256: str | None = None,
 ) -> tuple[list[tuple[str, int]], list[Path]]:
     pending: list[tuple[str, int]] = []
     complete: list[Path] = []
@@ -82,6 +88,7 @@ def filter_pending_tasks(
                 suite=suite,
                 task_id=task_id,
                 expected_trials=int(expected_trials),
+                expected_contract_sha256=expected_contract_sha256,
             )
         except (OSError, json.JSONDecodeError, ValueError) as error:
             print(f"Invalid result will be rerun: {path}: {error}")
@@ -99,6 +106,8 @@ def build_worker_command(
     checkpoint_path: Path,
     dataset_stats_path: Path,
     output_dir: Path,
+    manager_config_path: Path,
+    run_contract_sha256: str,
     extra_overrides: Sequence[str] = (),
 ) -> tuple[list[str], dict[str, str]]:
     qwen_gpu, h3_gpu = (int(physical_pair[0]), int(physical_pair[1]))
@@ -113,6 +122,8 @@ def build_worker_command(
         f"WORKER.assignment_path={assignment_path}",
         f"WORKER.physical_qwen_gpu={qwen_gpu}",
         f"WORKER.physical_h3_gpu={h3_gpu}",
+        f"WORKER.manager_config_path={manager_config_path}",
+        f"WORKER.run_contract_sha256={run_contract_sha256}",
         *[str(value) for value in extra_overrides],
     ]
     environment = os.environ.copy()
@@ -172,6 +183,16 @@ def _validate_protocol(cfg: DictConfig, suites: tuple[str, ...], pairs: tuple[tu
             "replan": int(cfg.EVALUATION.replan_steps),
             "action_horizon": int(cfg.EVALUATION.action_horizon),
             "binarize_gripper": bool(cfg.EVALUATION.binarize_gripper),
+            "use_action_ensembler": bool(cfg.EVALUATION.use_action_ensembler),
+            "visualize_future_video": bool(cfg.EVALUATION.visualize_future_video),
+            "num_inference_steps": int(cfg.EVALUATION.num_inference_steps),
+            "sigma_shift": cfg.EVALUATION.get("sigma_shift"),
+            "text_cfg_scale": float(cfg.EVALUATION.text_cfg_scale),
+            "negative_prompt": str(cfg.EVALUATION.negative_prompt),
+            "rand_device": str(cfg.EVALUATION.rand_device),
+            "tiled": bool(cfg.EVALUATION.tiled),
+            "num_frames": int(cfg.data.train.num_frames),
+            "action_video_freq_ratio": int(cfg.data.train.action_video_freq_ratio),
         }
         expected = {
             "suites": FORMAL_SUITES,
@@ -182,25 +203,19 @@ def _validate_protocol(cfg: DictConfig, suites: tuple[str, ...], pairs: tuple[tu
             "replan": 10,
             "action_horizon": 32,
             "binarize_gripper": True,
+            "use_action_ensembler": False,
+            "visualize_future_video": False,
+            "num_inference_steps": 10,
+            "sigma_shift": None,
+            "text_cfg_scale": 1.0,
+            "negative_prompt": "",
+            "rand_device": "cpu",
+            "tiled": False,
+            "num_frames": 33,
+            "action_video_freq_ratio": 8,
         }
         if observed != expected:
             raise ValueError(f"formal protocol mismatch: expected {expected}, got {observed}")
-
-
-def _worker_overrides(cfg: DictConfig) -> list[str]:
-    return [
-        f"EVALUATION.mode={cfg.EVALUATION.mode}",
-        f"EVALUATION.num_trials={int(cfg.EVALUATION.num_trials)}",
-        f"EVALUATION.num_steps_wait={int(cfg.EVALUATION.num_steps_wait)}",
-        f"EVALUATION.replan_steps={int(cfg.EVALUATION.replan_steps)}",
-        f"EVALUATION.action_horizon={int(cfg.EVALUATION.action_horizon)}",
-        f"EVALUATION.binarize_gripper={str(bool(cfg.EVALUATION.binarize_gripper)).lower()}",
-        f"EVALUATION.expected_checkpoint_sha256={cfg.EVALUATION.expected_checkpoint_sha256}",
-        f"EVALUATION.expected_dataset_stats_sha256={cfg.EVALUATION.expected_dataset_stats_sha256}",
-        f"model.model_path={cfg.model.model_path}",
-        f"mixed_precision={cfg.mixed_precision}",
-        f"seed={cfg.seed}",
-    ]
 
 
 def _run_workers(
@@ -211,6 +226,8 @@ def _run_workers(
     checkpoint_path: Path,
     dataset_stats_path: Path,
     extra_overrides: Sequence[str],
+    manager_config_path: Path,
+    run_contract_sha256: str,
 ) -> None:
     assignment_dir = output_dir / "assignments"
     log_dir = output_dir / "worker_logs"
@@ -232,6 +249,8 @@ def _run_workers(
             checkpoint_path=checkpoint_path,
             dataset_stats_path=dataset_stats_path,
             output_dir=output_dir,
+            manager_config_path=manager_config_path,
+            run_contract_sha256=run_contract_sha256,
             extra_overrides=extra_overrides,
         )
         log_handle = (log_dir / f"pair{index}.log").open("a", encoding="utf-8")
@@ -262,6 +281,11 @@ def _write_or_validate_contract(path: Path, contract: dict[str, Any]) -> None:
                 f"output directory contains a mismatched run contract: {path}"
             )
         return
+    existing_entries = list(path.parent.iterdir()) if path.parent.is_dir() else []
+    if existing_entries:
+        raise ValueError(
+            f"refusing to create a run contract in non-empty output directory: {path.parent}"
+        )
     atomic_write_json(path, contract)
 
 
@@ -290,6 +314,17 @@ def main(cfg: DictConfig) -> None:
     _validate_protocol(cfg, suites, pairs)
     output_dir = Path(str(cfg.EVALUATION.output_dir)).expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
+    git_status = subprocess.check_output(
+        ["git", "status", "--porcelain", "--untracked-files=all"], text=True
+    ).strip()
+    if str(cfg.EVALUATION.mode) == "formal" and git_status:
+        raise ValueError(
+            "formal evaluation requires a clean git worktree; "
+            f"found:\n{git_status}"
+        )
+    resolved_config = OmegaConf.to_container(cfg, resolve=True)
+    if not isinstance(resolved_config, dict):
+        raise ValueError("resolved Hydra configuration must be a mapping")
     contract = {
         "mode": str(cfg.EVALUATION.mode),
         "code_commit": _git_commit(),
@@ -307,15 +342,38 @@ def main(cfg: DictConfig) -> None:
         "action_horizon": int(cfg.EVALUATION.action_horizon),
         "max_steps": {"default": 400, "libero_10": 700},
         "binarize_gripper": bool(cfg.EVALUATION.binarize_gripper),
+        "num_inference_steps": int(cfg.EVALUATION.num_inference_steps),
+        "sigma_shift": (
+            None
+            if cfg.EVALUATION.get("sigma_shift") is None
+            else float(cfg.EVALUATION.sigma_shift)
+        ),
+        "text_cfg_scale": float(cfg.EVALUATION.text_cfg_scale),
+        "negative_prompt": str(cfg.EVALUATION.negative_prompt),
+        "rand_device": str(cfg.EVALUATION.rand_device),
+        "tiled": bool(cfg.EVALUATION.tiled),
+        "use_action_ensembler": bool(cfg.EVALUATION.use_action_ensembler),
+        "visualize_future_video": bool(cfg.EVALUATION.visualize_future_video),
+        "model_path": str(cfg.model.model_path),
+        "mixed_precision": str(cfg.mixed_precision),
+        "data_num_frames": int(cfg.data.train.num_frames),
+        "action_video_freq_ratio": int(cfg.data.train.action_video_freq_ratio),
+        "video_size": [int(value) for value in cfg.data.train.video_size],
+        "resolved_config_sha256": contract_sha256(resolved_config),
+        "git_dirty": bool(git_status),
+        "git_status": git_status,
     }
+    run_contract_sha256 = contract_sha256(contract)
     _write_or_validate_contract(output_dir / "run_contract.json", contract)
-    OmegaConf.save(cfg, output_dir / "resolved_config.yaml", resolve=True)
+    resolved_config_path = output_dir / "resolved_config.yaml"
+    OmegaConf.save(cfg, resolved_config_path, resolve=True)
 
     tasks = build_task_list(suites, int(cfg.MULTIRUN.tasks_per_suite))
     pending, complete = filter_pending_tasks(
         tasks,
         output_dir=output_dir,
         expected_trials=int(cfg.EVALUATION.num_trials),
+        expected_contract_sha256=run_contract_sha256,
     )
     print(f"Resume preflight: {len(complete)} complete, {len(pending)} pending")
     assignments = distribute_tasks(pending, len(pairs))
@@ -325,7 +383,9 @@ def main(cfg: DictConfig) -> None:
         output_dir=output_dir,
         checkpoint_path=checkpoint_path,
         dataset_stats_path=dataset_stats_path,
-        extra_overrides=_worker_overrides(cfg),
+        extra_overrides=(),
+        manager_config_path=resolved_config_path,
+        run_contract_sha256=run_contract_sha256,
     )
 
     result_paths = [
@@ -337,6 +397,7 @@ def main(cfg: DictConfig) -> None:
         suites=suites,
         tasks_per_suite=int(cfg.MULTIRUN.tasks_per_suite),
         trials_per_task=int(cfg.EVALUATION.num_trials),
+        expected_contract_sha256=run_contract_sha256,
     )
     atomic_write_json(output_dir / "summary.json", summary)
     for suite in suites:
