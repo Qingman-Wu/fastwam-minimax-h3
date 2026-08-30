@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,28 @@ from omegaconf import DictConfig
 
 from experiments.libero.eval_runtime_utils import validate_h3_local_device_mapping
 from experiments.libero.h3_eval_contract import validate_task_result
+
+
+def validate_visible_pair(
+    raw_visible_devices: str | None,
+    physical_pair: tuple[int, int],
+) -> tuple[int, int]:
+    try:
+        visible = tuple(
+            int(value.strip())
+            for value in str(raw_visible_devices).split(",")
+            if value.strip()
+        )
+    except ValueError as error:
+        raise ValueError(
+            f"CUDA_VISIBLE_DEVICES must contain the assigned physical pair, got {raw_visible_devices}"
+        ) from error
+    expected = (int(physical_pair[0]), int(physical_pair[1]))
+    if visible != expected:
+        raise ValueError(
+            f"CUDA_VISIBLE_DEVICES must be {expected[0]},{expected[1]}, got {raw_visible_devices}"
+        )
+    return expected
 
 
 def load_assignment(path: Path) -> list[tuple[str, int]]:
@@ -126,6 +149,7 @@ def main(cfg: DictConfig) -> None:
         int(cfg.WORKER.physical_qwen_gpu),
         int(cfg.WORKER.physical_h3_gpu),
     )
+    validate_visible_pair(os.environ.get("CUDA_VISIBLE_DEVICES"), physical_pair)
     paths = run_assignment(cfg, assignment_path, physical_pair=physical_pair)
     print(f"Worker {physical_pair} completed {len(paths)} task(s).")
 

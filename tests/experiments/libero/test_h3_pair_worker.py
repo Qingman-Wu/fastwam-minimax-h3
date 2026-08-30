@@ -8,6 +8,7 @@ from experiments.libero.eval_h3_libero_pair_worker import (
     load_assignment,
     result_path_for_task,
     run_assignment,
+    validate_visible_pair,
 )
 
 
@@ -53,6 +54,13 @@ def test_load_assignment_rejects_duplicate_and_malformed_tasks(tmp_path: Path):
     with pytest.raises(ValueError, match="task_id"):
         load_assignment(assignment)
 
+
+def test_validate_visible_pair_requires_exactly_the_assigned_two_devices():
+    assert validate_visible_pair("2,3", (2, 3)) == (2, 3)
+
+    for visible in (None, "2", "2,3,4", "0,1"):
+        with pytest.raises(ValueError, match="CUDA_VISIBLE_DEVICES"):
+            validate_visible_pair(visible, (2, 3))
 
 def test_run_assignment_loads_runtime_once_for_multiple_tasks(tmp_path: Path):
     assignment = tmp_path / "assignment.json"
