@@ -193,6 +193,9 @@ ln -sfn "$(pwd)/experiments/robotwin/fastwam_policy" "$(pwd)/third_party/RoboTwi
 
 Optional: evaluate released LIBERO checkpoint:
 
+For the MiniMax-H3 Scheme-A dual-GPU closed-loop protocol, use the dedicated
+[H3 LIBERO evaluation runbook](./docs/FASTWAM_H3_LIBERO_CLOSED_LOOP_EVAL_2026-08-30.md).
+
 The released `LIBERO` / `RoboTwin` evaluation managers default to `8` GPUs
 (`MULTIRUN.num_gpus=8` in `configs/sim_libero.yaml` and `configs/sim_robotwin.yaml`).
 If you want to evaluate with fewer GPUs, pass a smaller value such as
