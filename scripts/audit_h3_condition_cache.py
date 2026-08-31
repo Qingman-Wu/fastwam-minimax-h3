@@ -21,6 +21,7 @@ from fastwam.datasets.h3_condition_cache import (
     h3_condition_cache_path,
     load_h3_condition_cache_file,
 )
+from fastwam.evaluation.h3_action_prediction import cache_inventory_fingerprint
 from fastwam.utils.config_resolvers import register_default_resolvers
 
 
@@ -41,6 +42,14 @@ def _gather_objects(value, world_size: int):
     gathered = [None] * world_size
     dist.all_gather_object(gathered, value)
     return gathered
+
+
+def _broadcast_object(value, *, rank: int, world_size: int):
+    if world_size == 1:
+        return value
+    values = [value if rank == 0 else None]
+    dist.broadcast_object_list(values, src=0)
+    return values[0]
 
 
 def _merge_histograms(values) -> dict[str, int]:
@@ -354,6 +363,11 @@ def main(cfg: DictConfig) -> None:
         max_rows=max_rows,
         b2_verified_max_rows=b2_verified_max_rows,
     )
+    inventory_fingerprint = _broadcast_object(
+        cache_inventory_fingerprint(cache_dir) if rank == 0 else None,
+        rank=rank,
+        world_size=world_size,
+    )
 
     report = {
         "schema_version": 3,
@@ -361,6 +375,7 @@ def main(cfg: DictConfig) -> None:
         **gates,
         "world_size": world_size,
         "cache_dir": str(cache_dir.resolve()),
+        "cache_inventory_fingerprint": inventory_fingerprint,
         "manifest_path": str((cache_dir / manifest_name).resolve()),
         "manifest": manifest,
         "unique_cache_file_count": len(cache_files),
