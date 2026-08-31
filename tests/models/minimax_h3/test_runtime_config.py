@@ -78,6 +78,7 @@ def test_runtime_wires_scheme_b_dimensions_schedulers_and_lora(monkeypatch):
     assert captured["action_horizon"] == 32
     assert captured["action_token_rope"] is True
     assert captured["use_gradient_checkpointing"] is False
+    assert captured["gradient_checkpointing_blocks"] is None
 
 
 def test_scheme_b_does_not_expose_full_backbone_trainability_switch():

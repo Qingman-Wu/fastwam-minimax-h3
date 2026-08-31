@@ -618,6 +618,7 @@ class MiniMaxH3VideoBackbone(nn.Module):
         action_horizon: int = 32,
         action_token_rope: bool = True,
         use_gradient_checkpointing: bool = True,
+        gradient_checkpointing_blocks: int | None = None,
         **_: Any,
     ) -> None:
         super().__init__()
@@ -642,6 +643,27 @@ class MiniMaxH3VideoBackbone(nn.Module):
         self.action_horizon = int(action_horizon)
         self.action_token_rope = bool(action_token_rope)
         self.use_gradient_checkpointing = bool(use_gradient_checkpointing)
+        if gradient_checkpointing_blocks is None:
+            gradient_checkpointing_blocks = (
+                self.num_layers if self.use_gradient_checkpointing else 0
+            )
+        self.gradient_checkpointing_blocks = int(
+            gradient_checkpointing_blocks
+        )
+        if not 0 <= self.gradient_checkpointing_blocks <= self.num_layers:
+            raise ValueError(
+                "gradient_checkpointing_blocks must be between 0 and "
+                f"num_layers={self.num_layers}, got "
+                f"{self.gradient_checkpointing_blocks}"
+            )
+        if (
+            not self.use_gradient_checkpointing
+            and self.gradient_checkpointing_blocks != 0
+        ):
+            raise ValueError(
+                "gradient_checkpointing_blocks must be 0 when "
+                "use_gradient_checkpointing=false"
+            )
         self.patch_size = tuple(int(v) for v in patch_size)
         self.video_attention_mask_mode = str(video_attention_mask_mode)
         patch_dim = self.latents_dim * math.prod(self.patch_size)
@@ -918,6 +940,9 @@ class MiniMaxH3VideoBackbone(nn.Module):
             for index, length in enumerate(text_lengths)
         ):
             raise ValueError("qwen_valid must be a contiguous prefix per sample")
+        h3_keys_are_all_valid = all(
+            int(length) == max_text_length for length in text_lengths
+        )
 
         keyframe_patches, keyframe_meta = self.patchify(clean_keyframe_latents)
         video_patches, video_meta = self.patchify(noisy_video_latents)
@@ -1133,7 +1158,11 @@ class MiniMaxH3VideoBackbone(nn.Module):
                     action_inverse_indices=action_inverse_indices,
                 )
                 attended = segmented_h3_state_action_attention(
-                    q, k, v, layout
+                    q,
+                    k,
+                    v,
+                    layout,
+                    h3_keys_are_all_valid=h3_keys_are_all_valid,
                 )
                 updated = _block.post_attention(
                     current_hidden, attended, modulation
@@ -1149,6 +1178,7 @@ class MiniMaxH3VideoBackbone(nn.Module):
 
             if (
                 self.use_gradient_checkpointing
+                and block_index < self.gradient_checkpointing_blocks
                 and scheme_b_training
                 and torch.is_grad_enabled()
             ):
@@ -1346,6 +1376,7 @@ def load_h3_video_backbone(
     action_horizon: int = 32,
     action_token_rope: bool = True,
     use_gradient_checkpointing: bool = True,
+    gradient_checkpointing_blocks: int | None = None,
     lora_rank: int = 0,
     lora_alpha: float = 32.0,
     lora_dropout: float = 0.0,
@@ -1361,6 +1392,11 @@ def load_h3_video_backbone(
             "action_horizon": int(action_horizon),
             "action_token_rope": bool(action_token_rope),
             "use_gradient_checkpointing": bool(use_gradient_checkpointing),
+            "gradient_checkpointing_blocks": (
+                None
+                if gradient_checkpointing_blocks is None
+                else int(gradient_checkpointing_blocks)
+            ),
         }
     )
 

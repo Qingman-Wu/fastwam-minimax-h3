@@ -65,3 +65,26 @@ def test_padded_queries_and_keys_do_not_contribute():
     output = segmented_h3_state_action_attention(qkv, qkv, qkv, layout)
     assert torch.count_nonzero(output[:, 2]) == 0
     assert torch.count_nonzero(output[:, 6]) == 0
+
+
+def test_all_valid_h3_fast_path_matches_masked_path():
+    qkv = torch.randn(
+        (2, 7, 2, 4), generator=torch.Generator().manual_seed(5)
+    )
+    layout = SegmentedAttentionLayout(
+        h3_length=3,
+        action_length=3,
+        h3_valid=torch.ones(2, 3, dtype=torch.bool),
+        action_valid=torch.tensor(
+            [[True, True, True], [True, True, False]]
+        ),
+    )
+    masked = segmented_h3_state_action_attention(qkv, qkv, qkv, layout)
+    fast = segmented_h3_state_action_attention(
+        qkv,
+        qkv,
+        qkv,
+        layout,
+        h3_keys_are_all_valid=True,
+    )
+    torch.testing.assert_close(fast, masked)

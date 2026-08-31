@@ -380,7 +380,7 @@ def test_real_tiny_single_stream_checkpoints_when_frozen_video_is_eval(monkeypat
     video_expert = MiniMaxH3VideoBackbone(
         hidden_size=8,
         ffn_hidden_size=16,
-        num_layers=1,
+        num_layers=3,
         token_refiner_num_layers=1,
         num_attention_heads=2,
         attention_head_dim=8,
@@ -395,6 +395,7 @@ def test_real_tiny_single_stream_checkpoints_when_frozen_video_is_eval(monkeypat
         action_dim=3,
         action_horizon=3,
         use_gradient_checkpointing=True,
+        gradient_checkpointing_blocks=2,
     ).eval()
     for module in video_expert.scheme_b_trainable_modules():
         module.train()
@@ -443,7 +444,7 @@ def test_real_tiny_single_stream_checkpoints_when_frozen_video_is_eval(monkeypat
         + output["action_prediction"].float().square().mean()
     )
     loss.backward()
-    assert checkpoint_calls == 1
+    assert checkpoint_calls == 2
     video_grads = [
         parameter.grad
         for parameter in video_expert.parameters()
@@ -457,3 +458,39 @@ def test_real_tiny_single_stream_checkpoints_when_frozen_video_is_eval(monkeypat
     ]
     assert video_grads and action_grads
     assert all(torch.isfinite(grad).all() for grad in video_grads + action_grads)
+
+
+def test_gradient_checkpointing_blocks_validates_partial_checkpoint_range():
+    common = {
+        "hidden_size": 8,
+        "ffn_hidden_size": 16,
+        "num_layers": 3,
+        "token_refiner_num_layers": 0,
+        "num_attention_heads": 2,
+        "attention_head_dim": 8,
+        "latents_dim": 2,
+        "patch_size": (1, 2, 2),
+        "text_dim": 5,
+        "timestep_input_dim": 4,
+        "time_embed_hidden_size": 8,
+        "time_embed_dim": 8,
+        "rope_inv_freq_len": 1,
+        "state_dim": 4,
+        "action_dim": 3,
+        "action_horizon": 3,
+        "use_gradient_checkpointing": True,
+    }
+    model = MiniMaxH3VideoBackbone(
+        **common, gradient_checkpointing_blocks=2
+    )
+    assert model.gradient_checkpointing_blocks == 2
+
+    for invalid in (-1, 4):
+        try:
+            MiniMaxH3VideoBackbone(
+                **common, gradient_checkpointing_blocks=invalid
+            )
+        except ValueError as error:
+            assert "gradient_checkpointing_blocks" in str(error)
+        else:
+            raise AssertionError(f"expected invalid block count {invalid}")

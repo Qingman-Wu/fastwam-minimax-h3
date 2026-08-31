@@ -24,13 +24,15 @@ def _attend(
     q: torch.Tensor,
     k: torch.Tensor,
     v: torch.Tensor,
-    key_valid: torch.Tensor,
+    key_valid: torch.Tensor | None,
 ) -> torch.Tensor:
     return F.scaled_dot_product_attention(
         q.transpose(1, 2),
         k.transpose(1, 2),
         v.transpose(1, 2),
-        attn_mask=key_valid[:, None, None, :],
+        attn_mask=(
+            None if key_valid is None else key_valid[:, None, None, :]
+        ),
     ).transpose(1, 2)
 
 
@@ -39,6 +41,8 @@ def segmented_h3_state_action_attention(
     k: torch.Tensor,
     v: torch.Tensor,
     layout: SegmentedAttentionLayout,
+    *,
+    h3_keys_are_all_valid: bool = False,
 ) -> torch.Tensor:
     if q.ndim != 4 or q.shape != k.shape or q.shape != v.shape:
         raise ValueError("q/k/v must share [B,S,H,D]")
@@ -54,10 +58,19 @@ def segmented_h3_state_action_attention(
         (batch_size, 1), device=q.device, dtype=torch.bool
     )
 
+    # A general boolean mask makes PyTorch select a materially slower SDPA
+    # path on H20.  The B=1 training collate has no Qwen padding, so its H3
+    # keys are known to be all-valid before entering the 50-block loop.
+    # Preserve the masked path for mixed-length batches.
+    h3_key_valid = None if h3_keys_are_all_valid else h3_valid
     h3_output = _attend(
-        q[:, :h3_end], k[:, :h3_end], v[:, :h3_end], h3_valid
+        q[:, :h3_end], k[:, :h3_end], v[:, :h3_end], h3_key_valid
     )
-    state_key_valid = torch.cat((h3_valid, state_valid), dim=1)
+    state_key_valid = (
+        None
+        if h3_keys_are_all_valid
+        else torch.cat((h3_valid, state_valid), dim=1)
+    )
     state_output = _attend(
         q[:, h3_end:state_end],
         k[:, :state_end],

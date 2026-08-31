@@ -38,6 +38,9 @@ model:
   load_text_encoder: false
   load_vae: false
   use_gradient_checkpointing: true
+  # 2026-08-31 H20 benchmark: checkpoint the first 40/50 blocks. This keeps
+  # 5.5+ GiB of physical headroom while avoiding recompute in the last ten.
+  gradient_checkpointing_blocks: 40
   # The 32 action rows span the same complete interval as 21 visual
   # transitions: 24 * 32 / 21. This is an assertion of the derived clock.
   action_fps: 36.57142857142857

@@ -164,6 +164,7 @@ def create_fastwam_h3(
     action_horizon: int = 32,
     action_token_rope: bool = True,
     use_gradient_checkpointing: bool = True,
+    gradient_checkpointing_blocks: int | None = None,
     action_scheduler=None,
     video_scheduler=None,
     loss=None,
@@ -225,6 +226,11 @@ def create_fastwam_h3(
         action_horizon=int(action_horizon),
         action_token_rope=bool(action_token_rope),
         use_gradient_checkpointing=bool(use_gradient_checkpointing),
+        gradient_checkpointing_blocks=(
+            None
+            if gradient_checkpointing_blocks is None
+            else int(gradient_checkpointing_blocks)
+        ),
         load_text_encoder=bool(load_text_encoder),
         load_vae=bool(load_vae),
         text_encoder_device=(

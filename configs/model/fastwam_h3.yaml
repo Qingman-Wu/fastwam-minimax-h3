@@ -9,6 +9,9 @@ action_dim: ${data.train.processor.action_output_dim}
 action_horizon: 32
 action_token_rope: true
 use_gradient_checkpointing: true
+# Number of leading H3 blocks to checkpoint. Null checkpoints every block;
+# lowering this trades activation memory for less backward recomputation.
+gradient_checkpointing_blocks: null
 keyframe_condition_strength: 0.999
 video_fps: 24.0
 # Optional assertion for a task's equivalent Action MM-RoPE clock. When null,
