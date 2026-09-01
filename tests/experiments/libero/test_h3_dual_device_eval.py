@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 
+from hydra import compose, initialize_config_dir
 import pytest
 import yaml
 from omegaconf import OmegaConf
@@ -99,6 +100,32 @@ def test_scheme_b_config_freezes_model_and_protocol_fields():
     assert config["EVALUATION"]["replan_steps"] == 10
     assert config["EVALUATION"]["expected_checkpoint_sha256"] is None
     assert config["MULTIRUN"]["gpu_pairs"] == [[0, 1]]
+
+
+def test_scheme_b_composed_config_is_scheme_b_only_and_launchable():
+    root = Path(__file__).resolve().parents[3]
+    with initialize_config_dir(version_base="1.3", config_dir=str(root / "configs")):
+        config = compose(config_name="sim_libero_h3_scheme_b_closed_loop")
+
+    assert config.model._target_ == "fastwam.runtime.create_fastwam_h3"
+    assert config.data.train.num_video_frames == 22
+    assert config.data.train.action_video_freq_ratio is None
+    assert "skip_dit_load_from_pretrain" not in config.model
+    assert "action_dit_pretrained_path" not in config.model
+    assert config.ckpt is None
+    assert config.gpu_id == 0
+    assert config.EVALUATION.task_suite_name == "libero_spatial"
+    assert config.EVALUATION.task_id == 0
+    assert config.EVALUATION.env_num == 1
+    assert config.EVALUATION.num_trials == 50
+    assert list(config.MULTIRUN.task_suite_names) == [
+        "libero_spatial",
+        "libero_object",
+        "libero_goal",
+        "libero_10",
+    ]
+    assert config.MULTIRUN.tasks_per_suite == 10
+    assert config.MULTIRUN.gpu_pairs == [[0, 1]]
 
 
 def test_validate_h3_local_device_mapping_requires_qwen_zero_and_h3_one():

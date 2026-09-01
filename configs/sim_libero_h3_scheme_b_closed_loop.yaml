@@ -1,9 +1,12 @@
 # @package _global_
 
 defaults:
-  - sim_libero
+  - train
   - override /task: libero_h3_uncond_2cam224_1e-4
   - _self_
+
+ckpt: null
+gpu_id: 0
 
 model:
   load_text_encoder: true
@@ -13,11 +16,15 @@ model:
   gradient_checkpointing_blocks: 0
 
 EVALUATION:
+  task_suite_name: libero_spatial
+  task_id: 0
+  output_dir: ./evaluate_results/libero/${hydra:runtime.choices.task}/${now:%Y%m%d_%H%M%S}
   mode: formal
   device: cuda:1
   num_trials: 50
   num_steps_wait: 30
   replan_steps: 10
+  env_num: 1
   binarize_gripper: true
   use_action_ensembler: false
   visualize_future_video: false
