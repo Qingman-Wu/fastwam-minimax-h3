@@ -1,0 +1,50 @@
+# @package _global_
+
+defaults:
+  - sim_libero
+  - override /task: libero_h3_uncond_2cam224_1e-4
+  - _self_
+
+model:
+  load_text_encoder: true
+  load_vae: true
+  text_encoder_device: cuda:0
+  use_gradient_checkpointing: false
+  gradient_checkpointing_blocks: 0
+
+EVALUATION:
+  mode: formal
+  device: cuda:1
+  num_trials: 50
+  num_steps_wait: 30
+  replan_steps: 10
+  binarize_gripper: true
+  use_action_ensembler: false
+  visualize_future_video: false
+  action_horizon: 32
+  num_inference_steps: 10
+  sigma_shift: null
+  text_cfg_scale: 1.0
+  negative_prompt: ""
+  rand_device: cpu
+  tiled: false
+  dataset_stats_path: null
+  expected_checkpoint_sha256: null
+  expected_dataset_stats_sha256: null
+
+MULTIRUN:
+  task_suite_names:
+    - libero_spatial
+    - libero_object
+    - libero_goal
+    - libero_10
+  tasks_per_suite: 10
+  gpu_pairs:
+    - [0, 1]
+
+WORKER:
+  manager_config_path: null
+  assignment_path: null
+  physical_qwen_gpu: null
+  physical_h3_gpu: null
+  run_contract_sha256: null
