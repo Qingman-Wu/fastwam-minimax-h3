@@ -532,6 +532,87 @@ def test_episode_does_not_read_action_video_ratio_when_visualization_is_disabled
     assert psnr is None
 
 
+def test_single_task_records_episode_duration_and_cuda_memory(monkeypatch, tmp_path):
+    cfg = _scheme_b_cfg()
+    cfg.EVALUATION.update(
+        {
+            "task_id": 0,
+            "num_trials": 2,
+            "visualize_future_video": False,
+        }
+    )
+    outcomes = iter([True, False])
+    times = iter([10.0, 11.25, 20.0, 22.5])
+    snapshots = iter(
+        [
+            {"cuda:0": {"allocated_bytes": 100}},
+            {"cuda:0": {"allocated_bytes": 110}},
+        ]
+    )
+    monkeypatch.setattr(eval_single.time, "time", lambda: next(times))
+    monkeypatch.setattr(
+        eval_single,
+        "run_single_episode",
+        lambda *_args, **_kwargs: (next(outcomes), [], [], None),
+    )
+    monkeypatch.setattr(eval_single, "_cuda_memory_snapshot", lambda: next(snapshots))
+    monkeypatch.setattr(eval_single, "save_rollout_video", lambda *_args, **_kwargs: None)
+
+    results = eval_single._run_single_task_with_env(
+        env=object(),
+        task_description="task",
+        initial_states=["state-0", "state-1"],
+        model=object(),
+        processor=object(),
+        cfg=cfg,
+        video_dir=tmp_path,
+        predicted_video_dir=tmp_path,
+        action_horizon=32,
+        input_w=448,
+        input_h=224,
+        model_device="cuda:1",
+    )
+
+    assert results["episode_metrics"] == [
+        {
+            "episode_idx": 0,
+            "success": True,
+            "duration_seconds": 1.25,
+            "cuda_memory_after": {"cuda:0": {"allocated_bytes": 100}},
+        },
+        {
+            "episode_idx": 1,
+            "success": False,
+            "duration_seconds": 2.5,
+            "cuda_memory_after": {"cuda:0": {"allocated_bytes": 110}},
+        },
+    ]
+
+
+def test_cuda_memory_snapshot_records_current_and_peak_for_each_visible_gpu(monkeypatch):
+    monkeypatch.setattr(eval_single.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(eval_single.torch.cuda, "device_count", lambda: 2)
+    monkeypatch.setattr(eval_single.torch.cuda, "memory_allocated", lambda idx: 100 + idx)
+    monkeypatch.setattr(eval_single.torch.cuda, "memory_reserved", lambda idx: 200 + idx)
+    monkeypatch.setattr(eval_single.torch.cuda, "max_memory_allocated", lambda idx: 300 + idx)
+    monkeypatch.setattr(eval_single.torch.cuda, "max_memory_reserved", lambda idx: 400 + idx)
+
+    assert eval_single._cuda_memory_snapshot() == {
+        "cuda:0": {
+            "allocated_bytes": 100,
+            "reserved_bytes": 200,
+            "peak_allocated_bytes": 300,
+            "peak_reserved_bytes": 400,
+        },
+        "cuda:1": {
+            "allocated_bytes": 101,
+            "reserved_bytes": 201,
+            "peak_allocated_bytes": 301,
+            "peak_reserved_bytes": 401,
+        },
+    }
+
+
 def test_evaluate_libero_task_writes_contract_validated_result(monkeypatch, tmp_path):
     cfg = _scheme_b_cfg()
     cfg.update(

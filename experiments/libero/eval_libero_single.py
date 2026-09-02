@@ -40,7 +40,7 @@ from fastwam.datasets.lerobot.utils.normalizer import load_dataset_stats_from_js
 from fastwam.utils.pytorch_utils import set_global_seed
 from fastwam.datasets.lerobot.robot_video_dataset import DEFAULT_PROMPT
 from libero.libero import benchmark
-from action_ensembler import ActionEnsembler
+from experiments.libero.action_ensembler import ActionEnsembler
 
 from experiments.libero.eval_runtime_utils import (
     atomic_write_json,
@@ -628,12 +628,14 @@ def _run_single_task_with_env(
         "failure_episodes": [],
         "success_episodes": [],
         "task_description": task_description,
+        "episode_metrics": [],
     }
     if visualize_future_video:
         results["episode_future_video_psnr"] = []
         results["future_video_psnr_mean"] = None
 
     for trial_idx in range(int(cfg.EVALUATION.num_trials)):
+        episode_started = time.time()
         success, replay_images, predicted_future_video_clips, episode_mean_psnr = run_single_episode(
             env=env,
             initial_state=initial_states[trial_idx],
@@ -647,11 +649,20 @@ def _run_single_task_with_env(
             input_h=input_h,
             model_device=model_device,
         )
+        episode_duration = time.time() - episode_started
         if success:
             results["successes"] += 1
             results["success_episodes"].append(trial_idx)
         else:
             results["failure_episodes"].append(trial_idx)
+        results["episode_metrics"].append(
+            {
+                "episode_idx": trial_idx,
+                "success": bool(success),
+                "duration_seconds": episode_duration,
+                "cuda_memory_after": _cuda_memory_snapshot(),
+            }
+        )
         if visualize_future_video:
             results["episode_future_video_psnr"].append(episode_mean_psnr)
 
@@ -699,6 +710,22 @@ def _run_single_task_with_env(
         if len(valid_episode_psnr) > 0:
             results["future_video_psnr_mean"] = float(np.mean(valid_episode_psnr))
     return results
+
+
+def _cuda_memory_snapshot() -> dict[str, dict[str, int]]:
+    """Capture current and process-lifetime peak memory for each visible CUDA GPU."""
+
+    if not torch.cuda.is_available():
+        return {}
+    return {
+        f"cuda:{device_idx}": {
+            "allocated_bytes": int(torch.cuda.memory_allocated(device_idx)),
+            "reserved_bytes": int(torch.cuda.memory_reserved(device_idx)),
+            "peak_allocated_bytes": int(torch.cuda.max_memory_allocated(device_idx)),
+            "peak_reserved_bytes": int(torch.cuda.max_memory_reserved(device_idx)),
+        }
+        for device_idx in range(torch.cuda.device_count())
+    }
 
 
 def load_eval_runtime(cfg: DictConfig) -> EvalRuntime:
@@ -835,6 +862,7 @@ def evaluate_libero_task(
     )
     results.update(task_results)
     results["duration"] = time.time() - task_started
+    results["cuda_memory_final"] = _cuda_memory_snapshot()
     if output_file is None:
         output_file = local_log_dir / suite / f"task{int(task_id)}_results.json"
     atomic_write_json(output_file, results, encoder_cls=NumpyEncoder)
