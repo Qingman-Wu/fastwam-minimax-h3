@@ -1,4 +1,4 @@
-"""Run pre-training diagnostics for FastWAM-H3 joint-gradient Scheme A."""
+"""Run pre-training diagnostics for FastWAM-H3 Scheme B."""
 
 from __future__ import annotations
 
@@ -485,7 +485,6 @@ def main(cfg: DictConfig) -> None:
         "sample_index": sample_index,
         "seed": seed,
         "checkpoint": checkpoint_report,
-        "stop_action_gradient_to_h3": model.stop_action_gradient_to_h3,
         "probe": {
             "optimizer": "AdamW",
             "lora_only": True,

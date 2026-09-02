@@ -159,29 +159,28 @@ def create_fastwam(
 def create_fastwam_h3(
     model_path: str,
     video_dit_config,
-    action_dit_config,
-    action_dit_pretrained_path: str | None = None,
-    skip_dit_load_from_pretrain: bool = False,
-    proprio_dim: int | None = None,
+    action_dim: int,
+    state_dim: int,
+    action_horizon: int = 32,
+    action_token_rope: bool = True,
+    use_gradient_checkpointing: bool = True,
+    gradient_checkpointing_blocks: int | None = None,
     action_scheduler=None,
     video_scheduler=None,
     loss=None,
     load_text_encoder: bool = True,
     load_vae: bool = True,
     text_encoder_device: str | None = None,
-    mot_checkpoint_mixed_attn: bool = True,
     keyframe_condition_strength: float = 0.999,
     video_fps: float = 24.0,
     action_fps: float | None = None,
-    freeze_video_expert: bool = True,
     h3_lora_rank: int = 0,
     h3_lora_alpha: float = 32.0,
     h3_lora_dropout: float = 0.0,
-    stop_action_gradient_to_h3: bool = False,
     model_dtype: torch.dtype = torch.bfloat16,
     device: str = "cuda",
 ):
-    """Build the H3-native Scheme A video/action flow-matching policy."""
+    """Build the H3-native Scheme-B video/state/action flow model."""
     from .models.minimax_h3.fastwam import FastWAMH3
 
     def as_dict(value, name: str):
@@ -192,11 +191,10 @@ def create_fastwam_h3(
         return dict(value)
 
     video_dit_config = as_dict(video_dit_config, "video_dit_config")
-    action_dit_config = as_dict(action_dit_config, "action_dit_config")
     if video_scheduler is None:
-        raise ValueError("`video_scheduler` is required for FastWAM-H3 Scheme A")
+        raise ValueError("`video_scheduler` is required for FastWAM-H3 Scheme B")
     if action_scheduler is None:
-        raise ValueError("`action_scheduler` is required for FastWAM-H3 Scheme A")
+        raise ValueError("`action_scheduler` is required for FastWAM-H3 Scheme B")
     video_scheduler = as_dict(video_scheduler, "video_scheduler")
     action_scheduler = as_dict(action_scheduler, "action_scheduler")
     loss = {} if loss is None else as_dict(loss, "loss")
@@ -209,40 +207,30 @@ def create_fastwam_h3(
         if missing:
             raise ValueError(f"`{name}` is missing {sorted(missing)}")
 
-    geometry_keys = ("num_layers", "num_attention_heads", "attention_head_dim")
-    geometry_mismatch = {
-        key: (video_dit_config.get(key), action_dit_config.get(key))
-        for key in geometry_keys
-        if video_dit_config.get(key) != action_dit_config.get(key)
-    }
-    if geometry_mismatch:
-        raise ValueError(
-            "H3 video/action attention geometry must match: "
-            f"{geometry_mismatch}"
-        )
     if video_dit_config.get("video_attention_mask_mode", "bidirectional") != "bidirectional":
         raise ValueError(
-            "FastWAM-H3 Scheme A requires bidirectional packed H3 attention"
+            "FastWAM-H3 Scheme B requires bidirectional packed H3 attention"
         )
-    if proprio_dim is None or int(proprio_dim) <= 0:
-        raise ValueError("`proprio_dim` must be a positive state width")
-    configured_state_dim = action_dit_config.get("state_dim")
-    if configured_state_dim is not None and int(configured_state_dim) != int(proprio_dim):
-        raise ValueError(
-            "action_dit_config.state_dim must match proprio_dim: "
-            f"{configured_state_dim} != {proprio_dim}"
-        )
-    action_dit_config["state_dim"] = int(proprio_dim)
-    action_dit_config["use_gradient_checkpointing"] = bool(
-        mot_checkpoint_mixed_attn
-    )
+    if int(state_dim) <= 0:
+        raise ValueError("`state_dim` must be a positive state width")
+    if int(action_dim) <= 0:
+        raise ValueError("`action_dim` must be a positive target width")
+    if int(action_horizon) != 32:
+        raise ValueError("Scheme B v1 requires action_horizon=32")
 
     return FastWAMH3.from_pretrained(
         model_path=model_path,
         video_dit_config=video_dit_config,
-        action_dit_config=action_dit_config,
-        action_dit_pretrained_path=action_dit_pretrained_path,
-        skip_dit_load_from_pretrain=bool(skip_dit_load_from_pretrain),
+        state_dim=int(state_dim),
+        action_dim=int(action_dim),
+        action_horizon=int(action_horizon),
+        action_token_rope=bool(action_token_rope),
+        use_gradient_checkpointing=bool(use_gradient_checkpointing),
+        gradient_checkpointing_blocks=(
+            None
+            if gradient_checkpointing_blocks is None
+            else int(gradient_checkpointing_blocks)
+        ),
         load_text_encoder=bool(load_text_encoder),
         load_vae=bool(load_vae),
         text_encoder_device=(
@@ -261,11 +249,9 @@ def create_fastwam_h3(
         loss_lambda_action=float(loss.get("lambda_action", 1.0)),
         video_fps=float(video_fps),
         action_fps=None if action_fps is None else float(action_fps),
-        freeze_video_expert=bool(freeze_video_expert),
         h3_lora_rank=int(h3_lora_rank),
         h3_lora_alpha=float(h3_lora_alpha),
         h3_lora_dropout=float(h3_lora_dropout),
-        stop_action_gradient_to_h3=bool(stop_action_gradient_to_h3),
     )
 
 
@@ -611,10 +597,10 @@ def run_inference(cfg: DictConfig):
     )
     if is_h3:
         infer_kwargs.update(
-            _prepare_h3_inference_state(
-                inference_cfg,
-                expected_state_dim=int(model.action_expert.state_dim),
-            )
+                _prepare_h3_inference_state(
+                    inference_cfg,
+                    expected_state_dim=int(model.video_expert.state_dim),
+                )
         )
         infer_kwargs["decode_video"] = bool(
             inference_cfg.get("decode_video", False)

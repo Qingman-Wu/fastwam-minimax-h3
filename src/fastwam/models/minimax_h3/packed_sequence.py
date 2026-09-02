@@ -1,4 +1,4 @@
-"""Packed-sequence metadata for FastWAM-H3 Scheme A.
+"""Packed-sequence metadata for FastWAM-H3.
 
 This module contains no model weights.  It is the single source of truth for
 the logical H3 row layout and for mapping robot action time onto H3 MM-RoPE.
@@ -120,7 +120,7 @@ def build_h3_packed_sample(
         )
     if keyframe_count != 1:
         raise ValueError(
-            f"Scheme A requires keyframe_count=1 for f0, got {keyframe_count}"
+            f"FastWAM-H3 requires keyframe_count=1 for f0, got {keyframe_count}"
         )
 
     device = qwen_tags.device

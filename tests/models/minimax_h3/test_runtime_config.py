@@ -1,3 +1,4 @@
+import inspect
 from pathlib import Path
 import tomllib
 
@@ -26,14 +27,10 @@ def minimal_kwargs():
             "attention_head_dim": 128,
             "video_attention_mask_mode": "bidirectional",
         },
-        "action_dit_config": {
-            "action_dim": 7,
-            "hidden_size": 1024,
-            "num_layers": 50,
-            "num_attention_heads": 56,
-            "attention_head_dim": 128,
-        },
-        "proprio_dim": 8,
+        "action_dim": 7,
+        "state_dim": 8,
+        "action_horizon": 32,
+        "action_token_rope": True,
         "video_scheduler": {
             "train_shift": 12.0,
             "infer_shift": 12.0,
@@ -50,14 +47,13 @@ def minimal_kwargs():
         "keyframe_condition_strength": 0.999,
         "video_fps": 24.0,
         "action_fps": 8.0,
-        "freeze_video_expert": True,
-        "mot_checkpoint_mixed_attn": False,
+        "use_gradient_checkpointing": False,
         "model_dtype": torch.float32,
         "device": "cpu",
     }
 
 
-def test_runtime_wires_both_schedulers_state_and_native_text(monkeypatch):
+def test_runtime_wires_scheme_b_dimensions_schedulers_and_lora(monkeypatch):
     captured = {}
     sentinel = object()
 
@@ -77,9 +73,21 @@ def test_runtime_wires_both_schedulers_state_and_native_text(monkeypatch):
     assert captured["keyframe_condition_strength"] == 0.999
     assert captured["loss_lambda_video"] == 1.0
     assert captured["loss_lambda_action"] == 1.0
-    assert captured["stop_action_gradient_to_h3"] is False
-    assert captured["action_dit_config"]["state_dim"] == 8
-    assert captured["action_dit_config"]["use_gradient_checkpointing"] is False
+    assert captured["state_dim"] == 8
+    assert captured["action_dim"] == 7
+    assert captured["action_horizon"] == 32
+    assert captured["action_token_rope"] is True
+    assert captured["use_gradient_checkpointing"] is False
+    assert captured["gradient_checkpointing_blocks"] is None
+
+
+def test_scheme_b_does_not_expose_full_backbone_trainability_switch():
+    assert "freeze_video_expert" not in inspect.signature(
+        create_fastwam_h3
+    ).parameters
+    assert "freeze_video_expert" not in inspect.signature(
+        FastWAMH3.__init__
+    ).parameters
 
 
 def test_runtime_requires_complete_video_scheduler():
@@ -90,15 +98,15 @@ def test_runtime_requires_complete_video_scheduler():
         create_fastwam_h3(**kwargs)
 
 
-def test_runtime_rejects_attention_geometry_mismatch():
+def test_runtime_rejects_non_32_action_horizon():
     kwargs = minimal_kwargs()
-    kwargs["action_dit_config"]["attention_head_dim"] = 64
+    kwargs["action_horizon"] = 31
 
-    with pytest.raises(ValueError, match="attention geometry"):
+    with pytest.raises(ValueError, match="action_horizon"):
         create_fastwam_h3(**kwargs)
 
 
-def test_h3_yaml_is_scheme_a_not_legacy_action_only():
+def test_h3_yaml_selects_only_scheme_b_runtime():
     config = OmegaConf.load(ROOT / "configs/model/fastwam_h3.yaml")
     raw = OmegaConf.to_container(config, resolve=False)
 
@@ -106,16 +114,15 @@ def test_h3_yaml_is_scheme_a_not_legacy_action_only():
     assert config.keyframe_condition_strength == 0.999
     assert config.video_dit_config.video_attention_mask_mode == "bidirectional"
     assert "audio_latents_dim" not in config.video_dit_config
-    assert config.action_dit_config.hidden_size == 1024
-    assert config.action_dit_config.num_attention_heads == 56
-    assert config.action_dit_config.attention_head_dim == 128
-    assert raw["action_dit_config"]["state_dim"] == (
-        "${data.train.processor.proprio_output_dim}"
-    )
-    assert "context_dim" not in config.action_dit_config
+    assert raw["action_dim"] == "${data.train.processor.action_output_dim}"
+    assert raw["state_dim"] == "${data.train.processor.proprio_output_dim}"
+    assert config.action_horizon == 32
+    assert config.action_token_rope is True
+    assert "action_dit_config" not in config
+    assert "action_dit_pretrained_path" not in config
+    assert "freeze_video_expert" not in config
     assert config.loss.lambda_video == 1.0
     assert config.loss.lambda_action == 1.0
-    assert config.stop_action_gradient_to_h3 is False
 
 
 def test_h3_task_uses_native_prompt_path_and_no_t5_cache():
@@ -137,7 +144,7 @@ def test_h3_task_uses_native_prompt_path_and_no_t5_cache():
     assert config.vae_cache_prefetch_batch_size == 2
     assert config.vae_cache_num_workers == 4
     assert config.batch_size == 1
-    assert config.model.mot_checkpoint_mixed_attn is True
+    assert config.model.use_gradient_checkpointing is True
     assert config.gradient_accumulation_steps == 16
 
 
@@ -182,7 +189,7 @@ def test_h3_cli_inference_passes_state_and_persists_primary_action(
         torch_dtype = torch.float32
         video_fps = 24.0
         text_conditioner = object()
-        action_expert = type("ActionInfo", (), {"state_dim": 4})()
+        video_expert = type("BackboneInfo", (), {"state_dim": 4})()
 
         def __init__(self):
             self.kwargs = None

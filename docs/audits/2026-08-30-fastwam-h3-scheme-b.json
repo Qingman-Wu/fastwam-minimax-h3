@@ -1,0 +1,155 @@
+{
+  "schema_version": 1,
+  "date": "2026-08-30",
+  "status": "implementation_passed_with_external_cache_gap",
+  "branch": "codex/fastwam-h3-scheme-b-2026-08-30",
+  "base_commit": "5a56aac894cd609a14d9a9093de95d8788238680",
+  "implementation_head": "a00fb82a99e423dc25e093a52fd51426b3cf58b7",
+  "production_training_started": false,
+  "tests": {
+    "first_party_suite": {
+      "passed": 186,
+      "failed": 0,
+      "scope": "tests/"
+    },
+    "selected_server_suite": {
+      "passed": 172,
+      "failed": 0,
+      "python": "3.10.20",
+      "torch": "2.7.1+cu128"
+    },
+    "strict_cache_and_dataset_suite": {
+      "passed": 35,
+      "failed": 0
+    },
+    "focused_review_fix_suite": {
+      "passed": 78,
+      "failed": 0
+    }
+  },
+  "tiny_cuda_gradient": {
+    "status": "passed",
+    "gpu": "NVIDIA H100 80GB HBM3",
+    "torch": "2.7.1+cu128",
+    "dtype": "torch.bfloat16",
+    "gradient_checkpointing": true,
+    "phase_one": {
+      "action_gate_abs_mean": 0.0,
+      "action_gate_abs_max": 0.0,
+      "action_adaln_gate_row_grad_abs_sum": 0.33127784729003906,
+      "action_adaln_shift_scale_grad_abs_sum": 0.0,
+      "state_encoder_grad_norm": 0.0,
+      "attention_lora_grad_norm_from_action_loss": 0.0,
+      "frozen_official_h3_grad_norm": 0.0
+    },
+    "phase_two": {
+      "action_gate_abs_mean": 0.004608154296875,
+      "action_gate_abs_max": 0.01214599609375,
+      "action_adaln_gate_row_grad_abs_sum": 0.034267038106918335,
+      "action_adaln_shift_scale_grad_abs_sum": 0.0010705133900046349,
+      "state_encoder_grad_norm": 0.00031011810642667115,
+      "attention_lora_grad_norm_from_action_loss": 0.00047677080146968365,
+      "frozen_official_h3_grad_norm": 0.0
+    },
+    "video_loss_only_attention_lora_grad_norm": 0.10184826701879501,
+    "peak_allocated_bytes": 68296704,
+    "peak_reserved_bytes": 69206016
+  },
+  "full_size": {
+    "status": "passed",
+    "gpu": "NVIDIA H100 80GB HBM3",
+    "gpu_total_memory_bytes": 85169143808,
+    "python": "3.10.20",
+    "torch": "2.7.1+cu128",
+    "dtype_policy": {
+      "official_h3_parameter_tensors": {
+        "torch.bfloat16": 522,
+        "torch.float32": 8
+      },
+      "attention_lora": "torch.bfloat16",
+      "scheme_b_new": "torch.bfloat16"
+    },
+    "parameter_counts": {
+      "total": 37551582183,
+      "frozen_official_h3": 33122643424,
+      "attention_lora": 63078400,
+      "scheme_b_new": 4365860359,
+      "trainable_total": 4428938759,
+      "action_adaln_proj": 4336819200,
+      "state_encoder": 28955136,
+      "action_in_proj": 43008,
+      "action_out_norm": 5376,
+      "action_out_head": 37639
+    },
+    "meta_parameter_count": 0,
+    "meta_buffer_count": 0,
+    "load_memory": {
+      "allocated_bytes": 75264077312,
+      "reserved_bytes": 75380031488
+    },
+      "no_grad_forward": {
+        "status": "passed",
+        "mandatory_for_audit_pass": true,
+      "sequence_geometry": {
+        "text_length": 140,
+        "video_latents": [1, 24, 7, 14, 28],
+        "state_rows": 1,
+        "action_horizon": 32,
+        "action_dim": 7
+      },
+      "video_prediction_shape": [1, 24, 7, 14, 28],
+      "action_prediction_shape": [1, 32, 7],
+      "action_gate_abs_mean": 0.0,
+      "action_gate_abs_max": 0.0,
+        "peak_allocated_bytes": 75610460672,
+      "peak_reserved_bytes": 75858182144
+    }
+  },
+  "visibility_and_leakage": {
+    "deterministic_perturbation_tests_passed": true,
+    "action_cannot_change_video_or_state": true,
+    "state_cannot_change_video_but_changes_action_after_gate_open": true,
+    "video_changes_state_and_action_after_gate_open": true,
+    "later_action_changes_earlier_action": true,
+    "invalid_action_rows_are_zero": true,
+    "invalid_action_perturbation_leaves_valid_outputs_unchanged": true,
+    "noisy_action_input_matches_scheduler_add_noise": true,
+    "clean_action_not_inserted_into_stream": true
+  },
+  "cache": {
+    "dataset_and_data_config_diff_from_5a56aac_is_empty": true,
+      "cache_unit_tests_passed": 35,
+      "available_server_cache_scope": "8-sample 5-frame partial audit cache",
+      "actual_vae_sample": {
+        "path": "/XYAIFS00/HDD_POOL/sysu_xdliang/sysu_xdliang_3/wuqingman/h3_action_eval_cache/vae_fp32_v3/1a16586a1b040c1d33ef05d940e65f9cef741a590228dc88c0d65d01254725fc.h3-vae-v1.pt",
+        "strict_load_passed": true,
+        "payload_checksum_passed": true,
+      "clean_keyframe_shape": [24, 1, 14, 28],
+      "posterior_shape": [24, 2, 14, 28],
+      "dtype": "torch.float32"
+    },
+      "actual_condition_sample": {
+        "path": "/XYAIFS00/HDD_POOL/sysu_xdliang/sysu_xdliang_3/wuqingman/h3_action_eval_cache/condition_schema5/09388190be84907895f2e304ef418a58da2e7092a62779248a18b258448fd710.h3-post-refiner-v5.pt",
+        "strict_load_passed": true,
+        "payload_checksum_passed": true,
+      "embedding_shape": [140, 5376],
+      "embedding_dtype": "torch.bfloat16"
+    },
+    "complete_22_frame_cache_found_on_server": false,
+    "cache_regeneration_performed": false
+  },
+  "unresolved_issues": [
+    {
+      "severity": "external_acceptance_gap",
+      "issue": "The server does not contain the complete 22-frame VAE and condition cache directories named in the approved plan. Only the prior 8-sample, 5-frame partial audit cache was discoverable, so complete production-cache reference coverage could not be re-audited in this task.",
+      "architecture_change_required": false,
+      "required_follow_up": "Provide or mount the existing complete 22-frame cache paths and rerun the strict cache auditors before production training."
+    },
+    {
+      "severity": "accepted_resource_boundary",
+      "issue": "No full-size optimizer/backward smoke was attempted. D17 explicitly makes this non-blocking on 2xH100 80GB.",
+      "architecture_change_required": false,
+      "required_follow_up": "Review this audit before authorizing production training."
+    }
+  ]
+}

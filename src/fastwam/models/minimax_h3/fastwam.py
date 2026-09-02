@@ -1,4 +1,4 @@
-"""FastWAM-H3 Scheme A training and joint inference orchestration."""
+"""FastWAM-H3 Scheme B training and joint inference orchestration."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ from fastwam.models.wan22.schedulers.scheduler_continuous import (
     WanContinuousFlowMatchScheduler,
 )
 
-from .action_dit import H3ActionDiT
 from .text_encoder import H3TextConditionBatch, MiniMaxH3TextConditioner
 from .video_dit import MiniMaxH3VideoBackbone, load_h3_video_backbone
 from .video_vae import MiniMaxH3VAEAdapter, augment_keyframe_latents
@@ -39,7 +38,7 @@ def _h3_checkpoint_fingerprint(model_path: str | Path) -> str:
 
 
 class FastWAMH3(nn.Module):
-    """H3 full-video target plus a state-prefixed independent Action Expert."""
+    """Single H3 stream for full-video, current-state, and Action targets."""
 
     inference_accepts_ground_truth_action = False
 
@@ -47,7 +46,6 @@ class FastWAMH3(nn.Module):
         self,
         *,
         video_expert: MiniMaxH3VideoBackbone,
-        action_expert: H3ActionDiT,
         vae: MiniMaxH3VAEAdapter | None,
         text_conditioner: MiniMaxH3TextConditioner | None,
         device: str | torch.device,
@@ -63,20 +61,18 @@ class FastWAMH3(nn.Module):
         loss_lambda_action: float = 1.0,
         video_fps: float = 24.0,
         action_fps: float | None = None,
-        freeze_video_expert: bool = True,
         h3_lora_rank: int = 0,
         h3_lora_alpha: float = 32.0,
         h3_lora_dropout: float = 0.0,
-        stop_action_gradient_to_h3: bool = False,
         base_h3_fingerprint: str = "unavailable",
     ) -> None:
         super().__init__()
-        if action_expert.num_layers != video_expert.num_layers:
-            raise ValueError("H3 action and video experts must have the same layer count")
-        if action_expert.num_heads != video_expert.num_heads:
-            raise ValueError("H3 action and video experts must have the same head count")
-        if action_expert.attn_head_dim != video_expert.attn_head_dim:
-            raise ValueError("H3 action and video experts must have the same head dimension")
+        if int(video_expert.state_dim) <= 0:
+            raise ValueError("H3 Scheme B state_dim must be positive")
+        if int(video_expert.action_dim) <= 0:
+            raise ValueError("H3 Scheme B action_dim must be positive")
+        if int(video_expert.action_horizon) <= 0:
+            raise ValueError("H3 Scheme B action_horizon must be positive")
         if not 0.0 <= float(keyframe_condition_strength) <= 1.0:
             raise ValueError("keyframe_condition_strength must be in [0, 1]")
         if float(video_fps) <= 0:
@@ -85,10 +81,9 @@ class FastWAMH3(nn.Module):
             raise ValueError("action_fps must be positive when configured")
 
         self.video_expert = video_expert
-        self.action_expert = action_expert
         self.vae = vae
         self.text_conditioner = text_conditioner
-        self.dit = action_expert
+        self.dit = video_expert
         self.device = torch.device(device)
         self.torch_dtype = torch_dtype
         self.keyframe_condition_strength = float(keyframe_condition_strength)
@@ -96,11 +91,9 @@ class FastWAMH3(nn.Module):
         self.loss_lambda_action = float(loss_lambda_action)
         self.video_fps = float(video_fps)
         self.action_fps = None if action_fps is None else float(action_fps)
-        self.freeze_video_expert = bool(freeze_video_expert)
         self.h3_lora_rank = int(h3_lora_rank)
         self.h3_lora_alpha = float(h3_lora_alpha)
         self.h3_lora_dropout = float(h3_lora_dropout)
-        self.stop_action_gradient_to_h3 = bool(stop_action_gradient_to_h3)
         self.base_h3_fingerprint = str(base_h3_fingerprint)
 
         self.train_video_scheduler = WanContinuousFlowMatchScheduler(
@@ -124,12 +117,12 @@ class FastWAMH3(nn.Module):
             self.vae.requires_grad_(False).eval()
         if self.text_conditioner is not None:
             self.text_conditioner.requires_grad_(False).eval()
-        self.video_expert.requires_grad_(not self.freeze_video_expert)
-        if self.freeze_video_expert:
-            for branch in self._h3_lora_branches():
-                branch.requires_grad_(True)
-        self.video_expert.eval() if self.freeze_video_expert else self.video_expert.train()
-        self.action_expert.to(device=self.device, dtype=self.torch_dtype)
+        self.video_expert.requires_grad_(False)
+        for branch in self._h3_lora_branches():
+            branch.requires_grad_(True)
+        for module in self.video_expert.scheme_b_trainable_modules():
+            module.requires_grad_(True)
+        self.video_expert.eval()
 
     @classmethod
     def from_pretrained(
@@ -137,9 +130,12 @@ class FastWAMH3(nn.Module):
         *,
         model_path: str | Path,
         video_dit_config: dict[str, Any],
-        action_dit_config: dict[str, Any],
-        action_dit_pretrained_path: str | Path | None,
-        skip_dit_load_from_pretrain: bool,
+        state_dim: int,
+        action_dim: int,
+        action_horizon: int,
+        action_token_rope: bool,
+        use_gradient_checkpointing: bool,
+        gradient_checkpointing_blocks: int | None = None,
         load_text_encoder: bool,
         load_vae: bool,
         text_encoder_device: str | torch.device,
@@ -156,11 +152,9 @@ class FastWAMH3(nn.Module):
         loss_lambda_action: float,
         video_fps: float,
         action_fps: float | None,
-        freeze_video_expert: bool,
         h3_lora_rank: int = 0,
         h3_lora_alpha: float = 32.0,
         h3_lora_dropout: float = 0.0,
-        stop_action_gradient_to_h3: bool = False,
     ) -> "FastWAMH3":
         model_path = Path(model_path)
         video_expert = load_h3_video_backbone(
@@ -170,18 +164,15 @@ class FastWAMH3(nn.Module):
             video_attention_mask_mode=video_dit_config.get(
                 "video_attention_mask_mode", "bidirectional"
             ),
-        )
-        video_expert.inject_attention_lora(
-            rank=h3_lora_rank,
-            alpha=h3_lora_alpha,
-            dropout=h3_lora_dropout,
-        )
-        action_expert = H3ActionDiT.from_pretrained(
-            action_dit_config=action_dit_config,
-            pretrained_path=action_dit_pretrained_path,
-            skip_load=skip_dit_load_from_pretrain,
-            device=device,
-            dtype=torch_dtype,
+            state_dim=state_dim,
+            action_dim=action_dim,
+            action_horizon=action_horizon,
+            action_token_rope=action_token_rope,
+            use_gradient_checkpointing=use_gradient_checkpointing,
+            gradient_checkpointing_blocks=gradient_checkpointing_blocks,
+            lora_rank=h3_lora_rank,
+            lora_alpha=h3_lora_alpha,
+            lora_dropout=h3_lora_dropout,
         )
         vae = (
             MiniMaxH3VAEAdapter(
@@ -199,7 +190,6 @@ class FastWAMH3(nn.Module):
         )
         return cls(
             video_expert=video_expert,
-            action_expert=action_expert,
             vae=vae,
             text_conditioner=text_conditioner,
             device=device,
@@ -215,11 +205,9 @@ class FastWAMH3(nn.Module):
             loss_lambda_action=loss_lambda_action,
             video_fps=video_fps,
             action_fps=action_fps,
-            freeze_video_expert=freeze_video_expert,
             h3_lora_rank=h3_lora_rank,
             h3_lora_alpha=h3_lora_alpha,
             h3_lora_dropout=h3_lora_dropout,
-            stop_action_gradient_to_h3=stop_action_gradient_to_h3,
             base_h3_fingerprint=_h3_checkpoint_fingerprint(model_path),
         )
 
@@ -256,11 +244,8 @@ class FastWAMH3(nn.Module):
         return effective
 
     def trainable_modules(self) -> list[nn.Module]:
-        modules: list[nn.Module] = [self.action_expert]
-        if not self.freeze_video_expert:
-            modules.append(self.video_expert)
-        else:
-            modules.extend(self._h3_lora_branches())
+        modules = list(self.video_expert.scheme_b_trainable_modules())
+        modules.extend(self._h3_lora_branches())
         return modules
 
     def train(self, mode: bool = True):
@@ -269,10 +254,11 @@ class FastWAMH3(nn.Module):
             self.vae.eval()
         if self.text_conditioner is not None:
             self.text_conditioner.eval()
-        if self.freeze_video_expert:
-            self.video_expert.eval()
-            for branch in self._h3_lora_branches():
-                branch.train(mode)
+        self.video_expert.eval()
+        for module in self.video_expert.scheme_b_trainable_modules():
+            module.train(mode)
+        for branch in self._h3_lora_branches():
+            branch.train(mode)
         return self
 
     @staticmethod
@@ -408,9 +394,9 @@ class FastWAMH3(nn.Module):
             proprio = proprio.unsqueeze(1)
         if proprio.ndim != 3 or proprio.shape[0] != batch_size:
             raise ValueError("proprio must be [B,T,Ds]")
-        if proprio.shape[-1] != self.action_expert.state_dim:
+        if proprio.shape[-1] != self.video_expert.state_dim:
             raise ValueError(
-                f"proprio state width must be {self.action_expert.state_dim}, got "
+                f"proprio state width must be {self.video_expert.state_dim}, got "
                 f"{proprio.shape[-1]}"
             )
         state_is_pad = sample.get("proprio_is_pad")
@@ -463,17 +449,22 @@ class FastWAMH3(nn.Module):
             raise ValueError(f"H3 video frame count must be 5+17k, got {video.shape[2]}")
         if video.shape[-2] % 32 or video.shape[-1] % 32:
             raise ValueError("H3 video height and width must be divisible by 32")
-        if action.ndim != 3 or action.shape[-1] != self.action_expert.action_dim:
+        if action.ndim != 3 or action.shape[-1] != self.video_expert.action_dim:
             raise ValueError(
-                f"action must be [B,N,{self.action_expert.action_dim}], got "
+                f"action must be [B,N,{self.video_expert.action_dim}], got "
                 f"{tuple(action.shape)}"
+            )
+        if action.shape[1] != self.video_expert.action_horizon:
+            raise ValueError(
+                f"action horizon must be {self.video_expert.action_horizon}, got "
+                f"{action.shape[1]}"
             )
         batch_size = video.shape[0]
         if action.shape[0] != batch_size:
             raise ValueError("video and action batch sizes must match")
         image_is_pad = sample.get("image_is_pad")
         if image_is_pad is not None and image_is_pad.to(torch.bool).any():
-            raise ValueError("Scheme A does not train video loss on padded frames")
+            raise ValueError("Scheme B does not train video loss on padded frames")
 
         first_frame = video[:, :, 0]
         qwen_embeddings, qwen_tags, qwen_valid = self._prepare_text_condition(
@@ -601,7 +592,6 @@ class FastWAMH3(nn.Module):
         noisy_action = noisy_action.masked_fill(~action_input_valid, 0.0)
 
         predictions = self.video_expert.forward_joint(
-            action_expert=self.action_expert,
             qwen_embeddings=qwen_embeddings,
             qwen_tags=qwen_tags,
             qwen_valid=qwen_valid,
@@ -623,7 +613,6 @@ class FastWAMH3(nn.Module):
             action_timestep_scale=float(
                 self.train_action_scheduler.num_train_timesteps
             ),
-            detach_h3_for_action=self.stop_action_gradient_to_h3,
             return_debug=bool(return_diagnostics),
             debug_block_indices=debug_block_indices,
         )
@@ -674,6 +663,18 @@ class FastWAMH3(nn.Module):
         return loss, metrics, {
             "loss_video": loss_video,
             "loss_action": loss_action,
+            "action_gate_abs_mean": predictions["debug"][
+                "action_gate_abs_mean"
+            ].detach(),
+            "action_gate_abs_max": predictions["debug"][
+                "action_gate_abs_max"
+            ].detach(),
+            "action_gate_abs_mean_by_layer": predictions["debug"][
+                "action_gate_abs_mean_by_layer"
+            ].detach(),
+            "action_gate_abs_max_by_layer": predictions["debug"][
+                "action_gate_abs_max_by_layer"
+            ].detach(),
             "base_progress": base_progress.detach(),
             "video_noise": video_noise.detach(),
             "action_noise": action_noise.detach(),
@@ -747,7 +748,7 @@ class FastWAMH3(nn.Module):
             or float(action_cfg_scale) != 1.0
         ):
             raise NotImplementedError(
-                "FastWAM-H3 Scheme A uses the CFG-distilled H3 single-branch "
+                "FastWAM-H3 Scheme B uses the CFG-distilled H3 single-branch "
                 "sampler: negative_prompt must be empty and both CFG scales "
                 "must be 1.0. Action CFG is not defined because action is a "
                 "joint prediction target, not a video input condition."
@@ -782,8 +783,11 @@ class FastWAMH3(nn.Module):
             raise ValueError(f"H3 num_frames must be 5+17k, got {num_frames}")
         if height % 32 or width % 32:
             raise ValueError("H3 input height and width must be divisible by 32")
-        if action_horizon <= 0:
-            raise ValueError("action_horizon must be positive")
+        if action_horizon != self.video_expert.action_horizon:
+            raise ValueError(
+                "action_horizon must match the Scheme-B backbone: "
+                f"{action_horizon} != {self.video_expert.action_horizon}"
+            )
         if num_inference_steps < 2:
             raise ValueError(
                 "H3 num_inference_steps counts sigma points and must be at least 2"
@@ -852,7 +856,11 @@ class FastWAMH3(nn.Module):
             latent_h,
             latent_w,
         )
-        action_shape = (batch_size, action_horizon, self.action_expert.action_dim)
+        action_shape = (
+            batch_size,
+            action_horizon,
+            self.video_expert.action_dim,
+        )
         generator = (
             None
             if seed is None
@@ -931,7 +939,6 @@ class FastWAMH3(nn.Module):
             action_deltas,
         ):
             predictions = self.video_expert.forward_joint(
-                action_expert=self.action_expert,
                 qwen_embeddings=qwen_embeddings,
                 qwen_tags=qwen_tags,
                 qwen_valid=qwen_valid,
@@ -953,7 +960,6 @@ class FastWAMH3(nn.Module):
                 action_timestep_scale=float(
                     self.infer_action_scheduler.num_train_timesteps
                 ),
-                detach_h3_for_action=self.stop_action_gradient_to_h3,
             )
             latents_video = self.infer_video_scheduler.step_h3_video(
                 predictions["video_prediction"],
@@ -1038,14 +1044,20 @@ class FastWAMH3(nn.Module):
         )
         return {"action": output["action"]}
 
-    def _action_expert_checkpoint_config(self) -> dict[str, int]:
+    def _scheme_b_checkpoint_config(self) -> dict[str, Any]:
         return {
-            "action_dim": int(self.action_expert.action_dim),
-            "state_dim": int(self.action_expert.state_dim),
-            "hidden_size": int(self.action_expert.hidden_size),
-            "num_layers": int(self.action_expert.num_layers),
-            "num_heads": int(self.action_expert.num_heads),
-            "attention_head_dim": int(self.action_expert.attn_head_dim),
+            "hidden_size": int(self.video_expert.hidden_size),
+            "time_embed_dim": int(self.video_expert.time_embed_dim),
+            "num_layers": int(self.video_expert.num_layers),
+            "state_dim": int(self.video_expert.state_dim),
+            "action_dim": int(self.video_expert.action_dim),
+            "action_horizon": int(self.video_expert.action_horizon),
+            "action_token_rope": bool(self.video_expert.action_token_rope),
+            "state_position_mode": "current_frame",
+            "attention_layout": "h3_state_action_segmented",
+            "action_scheduler_shift": float(self.train_action_scheduler.shift),
+            "video_scheduler_shift": float(self.train_video_scheduler.shift),
+            "action_adaln_mode": "full_width_zero_init",
         }
 
     def _h3_lora_checkpoint_config(self) -> dict[str, Any]:
@@ -1055,46 +1067,84 @@ class FastWAMH3(nn.Module):
             "alpha": self.h3_lora_alpha,
             "dropout": self.h3_lora_dropout,
             "targets": list(branches),
-            "base_h3_fingerprint": self.base_h3_fingerprint,
         }
+
+    @staticmethod
+    def _validate_checkpoint_tensors(
+        *,
+        label: str,
+        payload: Any,
+        expected: dict[str, torch.Tensor],
+    ) -> dict[str, torch.Tensor]:
+        if not isinstance(payload, dict):
+            raise ValueError(f"Checkpoint {label} must be a tensor dictionary")
+        actual_keys = set(payload)
+        expected_keys = set(expected)
+        if actual_keys != expected_keys:
+            missing = sorted(expected_keys - actual_keys)
+            unexpected = sorted(actual_keys - expected_keys)
+            raise ValueError(
+                f"Checkpoint {label} keys do not match: "
+                f"missing={missing[:10]}, unexpected={unexpected[:10]}"
+            )
+        validated: dict[str, torch.Tensor] = {}
+        for name, target in expected.items():
+            tensor = payload[name]
+            if not isinstance(tensor, torch.Tensor):
+                raise ValueError(f"Checkpoint {label} tensor {name!r} is not a tensor")
+            if tuple(tensor.shape) != tuple(target.shape):
+                raise ValueError(
+                    f"Checkpoint {label} tensor {name!r} has shape "
+                    f"{tuple(tensor.shape)}, expected {tuple(target.shape)}"
+                )
+            if tensor.is_floating_point() or tensor.is_complex():
+                if not torch.isfinite(tensor).all():
+                    raise ValueError(
+                        f"Checkpoint {label} tensor {name!r} must be finite"
+                    )
+            validated[name] = tensor
+        return validated
 
     def save_checkpoint(self, path: str | Path, optimizer=None, step=None):
         branches = self._named_h3_lora_branches()
         if self.h3_lora_rank > 0 and not branches:
             raise RuntimeError("Configured H3 LoRA branches are missing")
         payload = {
-            "schema_version": 3,
-            "action_expert": {
-                "config": self._action_expert_checkpoint_config(),
-                "state_dict": self.action_expert.state_dict(),
+            "schema_version": 4,
+            "backbone": "MiniMax-H3-FL2VA-Scheme-B-v1",
+            "scheme_b_config": self._scheme_b_checkpoint_config(),
+            "scheme_b_new_modules": {
+                name: parameter.detach().cpu()
+                for name, parameter in self.video_expert.scheme_b_named_parameters().items()
             },
-            "step": step,
-            "backbone": "MiniMax-H3-FL2VA-Scheme-A",
             "h3_lora_config": self._h3_lora_checkpoint_config(),
             "h3_lora": {
                 name: branch.state_dict() for name, branch in branches.items()
             },
+            "base_h3_fingerprint": self.base_h3_fingerprint,
+            "step": step,
         }
-        if not self.freeze_video_expert:
-            payload["video_expert"] = self.video_expert.state_dict()
         if optimizer is not None:
             payload["optimizer"] = optimizer.state_dict()
         torch.save(payload, path)
 
     def load_checkpoint(self, path: str | Path, optimizer=None):
         payload = torch.load(path, map_location="cpu", weights_only=False)
-        if payload.get("schema_version") != 3:
+        if not isinstance(payload, dict) or payload.get("schema_version") != 4:
             raise ValueError(
-                "Checkpoint is not a FastWAM-H3 Scheme A schema-3 checkpoint"
+                "Checkpoint is not a FastWAM-H3 Scheme B schema-4 checkpoint"
             )
-        action_payload = payload.get("action_expert")
-        if not isinstance(action_payload, dict):
-            raise ValueError("Checkpoint is missing the Action Expert payload")
-        expected_action_config = self._action_expert_checkpoint_config()
-        if action_payload.get("config") != expected_action_config:
+        if payload.get("backbone") != "MiniMax-H3-FL2VA-Scheme-B-v1":
             raise ValueError(
-                "Checkpoint Action Expert config does not match the model: "
-                f"{action_payload.get('config')} != {expected_action_config}"
+                "Checkpoint backbone is not MiniMax-H3-FL2VA-Scheme-B-v1"
+            )
+        if payload.get("base_h3_fingerprint") != self.base_h3_fingerprint:
+            raise ValueError("Checkpoint base H3 fingerprint does not match the model")
+        expected_scheme_b_config = self._scheme_b_checkpoint_config()
+        if payload.get("scheme_b_config") != expected_scheme_b_config:
+            raise ValueError(
+                "Checkpoint Scheme-B config does not match the model: "
+                f"{payload.get('scheme_b_config')} != {expected_scheme_b_config}"
             )
         expected_lora_config = self._h3_lora_checkpoint_config()
         if payload.get("h3_lora_config") != expected_lora_config:
@@ -1108,13 +1158,35 @@ class FastWAMH3(nn.Module):
             raise ValueError(
                 "Checkpoint H3 LoRA module names do not match the model"
             )
-        self.action_expert.load_state_dict(
-            action_payload["state_dict"], strict=True
+        scheme_b_parameters = self.video_expert.scheme_b_named_parameters()
+        validated_scheme_b = self._validate_checkpoint_tensors(
+            label="Scheme-B new modules",
+            payload=payload.get("scheme_b_new_modules"),
+            expected=scheme_b_parameters,
         )
+        validated_lora: dict[str, dict[str, torch.Tensor]] = {}
         for name, branch in branches.items():
-            branch.load_state_dict(lora_payload[name], strict=True)
-        if "video_expert" in payload:
-            self.video_expert.load_state_dict(payload["video_expert"], strict=True)
+            validated_lora[name] = self._validate_checkpoint_tensors(
+                label=f"LoRA {name}",
+                payload=lora_payload[name],
+                expected=branch.state_dict(),
+            )
+
+        with torch.no_grad():
+            for name, parameter in scheme_b_parameters.items():
+                parameter.copy_(
+                    validated_scheme_b[name].to(
+                        device=parameter.device, dtype=parameter.dtype
+                    )
+                )
+            for branch_name, branch in branches.items():
+                target_state = branch.state_dict()
+                for tensor_name, target in target_state.items():
+                    target.copy_(
+                        validated_lora[branch_name][tensor_name].to(
+                            device=target.device, dtype=target.dtype
+                        )
+                    )
         if optimizer is not None and "optimizer" in payload:
             optimizer.load_state_dict(payload["optimizer"])
         return payload
