@@ -64,7 +64,7 @@ tokenizers          0.22.2
 MuJoCo               3.3.2
 robosuite           1.4.1
 LIBERO source        /root/wuqingman/LIBERO-src
-simulation overlay  /root/wuqingman/eval_env_overlay
+simulation site     /root/wuqingman/venvs/egowam-libero-mj332/lib/python3.11/site-packages
 transformers overlay /root/wuqingman/.deps-transformers-4.57.6
 MiniMax-H3           /root/wuqingman/models/MiniMax-H3/FL2VA
 ```
@@ -77,7 +77,7 @@ cd /root/wuqingman/FastWAM-H3-scheme-b-eval-2026-09-01
 export MUJOCO_GL=egl
 export PYOPENGL_PLATFORM=egl
 export MUJOCO_EGL_DEVICE_ID=0
-export PYTHONPATH="$PWD:$PWD/src:/root/wuqingman/.deps-transformers-4.57.6:/root/wuqingman/eval_env_overlay:/root/wuqingman/LIBERO-src${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="$PWD:$PWD/src:/root/wuqingman/.deps-transformers-4.57.6:/root/wuqingman/venvs/egowam-libero-mj332/lib/python3.11/site-packages:/root/wuqingman/LIBERO-src${PYTHONPATH:+:$PYTHONPATH}"
 ```
 
 Environment smoke:
@@ -255,4 +255,3 @@ and stops on two optional missing packages (`openai` and `sapien`). These are
 outside the first-party `tests/` tree and are not dependencies of the LIBERO
 evaluator. The three first-party warnings are robosuite's missing private macro
 warnings described above.
-

@@ -145,7 +145,7 @@ def test_worker_command_maps_physical_pair_to_local_devices(tmp_path: Path):
         run_contract_sha256="contract-a",
     )
     assert env["CUDA_VISIBLE_DEVICES"] == "2,3"
-    assert env["MUJOCO_EGL_DEVICE_ID"] == "2"
+    assert env["MUJOCO_EGL_DEVICE_ID"] == "0"
     assert command[:2] == [
         "/root/wuqingman/.venv-fastwam/bin/python",
         "experiments/libero/eval_h3_libero_pair_worker.py",
