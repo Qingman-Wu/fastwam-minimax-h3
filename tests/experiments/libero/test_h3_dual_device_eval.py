@@ -411,6 +411,37 @@ def test_load_eval_runtime_preflights_then_strictly_loads_without_model_movement
     assert runtime.num_video_frames == 22
 
 
+@pytest.mark.parametrize(
+    ("dotted_key", "value", "match"),
+    [
+        ("EVALUATION.action_horizon", 31, "32 actions"),
+        ("model.text_encoder_device", "cuda:1", "local cuda:0"),
+        ("EVALUATION.device", "cuda:0", "local cuda:0"),
+    ],
+)
+def test_load_eval_runtime_rejects_invalid_geometry_or_device_mapping_before_io(
+    dotted_key, value, match
+):
+    cfg = _scheme_b_cfg()
+    cfg.update(
+        {
+            "ckpt": "/missing/checkpoint.pt",
+            "model": {"text_encoder_device": "cuda:0"},
+        }
+    )
+    cfg.EVALUATION.update(
+        {
+            "device": "cuda:1",
+            "env_num": 1,
+            "dataset_stats_path": "/missing/dataset_stats.json",
+        }
+    )
+    OmegaConf.update(cfg, dotted_key, value, merge=False)
+
+    with pytest.raises(ValueError, match=match):
+        eval_single.load_eval_runtime(cfg)
+
+
 class CloseTrackingEnv:
     def __init__(self):
         self.closed = 0
@@ -446,6 +477,59 @@ def test_run_single_task_closes_environment_on_exception(monkeypatch):
             action_horizon=1, input_w=1, input_h=1, model_device="cpu",
         )
     assert env.closed == 1
+
+
+def test_episode_does_not_read_action_video_ratio_when_visualization_is_disabled(
+    monkeypatch,
+):
+    cfg = _scheme_b_cfg()
+    cfg.EVALUATION.update(
+        {
+            "task_suite_name": "libero_spatial",
+            "num_steps_wait": 0,
+            "replan_steps": 10,
+            "visualize_future_video": False,
+            "use_action_ensembler": False,
+        }
+    )
+
+    class OneStepEnv:
+        def reset(self):
+            return None
+
+        def set_init_state(self, _initial_state):
+            return {}
+
+        def step(self, _action):
+            return {}, 0.0, True, {}
+
+    monkeypatch.setattr(
+        eval_single,
+        "_predict_action_chunk",
+        lambda *_args, **_kwargs: (
+            np.zeros((32, 7), dtype=np.float32),
+            {"image": np.zeros((2, 2, 3), dtype=np.uint8)},
+            None,
+        ),
+    )
+
+    success, _images, predicted_clips, psnr = eval_single.run_single_episode(
+        OneStepEnv(),
+        "state-0",
+        "task",
+        model=object(),
+        processor=object(),
+        cfg=cfg,
+        episode_idx=0,
+        action_horizon=32,
+        input_w=448,
+        input_h=224,
+        model_device="cpu",
+    )
+
+    assert success is True
+    assert predicted_clips == []
+    assert psnr is None
 
 
 def test_evaluate_libero_task_writes_contract_validated_result(monkeypatch, tmp_path):

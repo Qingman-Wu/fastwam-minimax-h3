@@ -48,6 +48,7 @@ from experiments.libero.eval_runtime_utils import (
     get_scheme_b_num_video_frames,
     prepare_model_for_eval,
     select_official_initial_states,
+    validate_h3_local_device_mapping,
 )
 from experiments.libero.h3_eval_contract import inspect_scheme_b_checkpoint, verify_artifact
 
@@ -448,7 +449,11 @@ def run_single_episode(
     num_steps_wait = int(cfg.EVALUATION.get("num_steps_wait", 5))
     use_action_ensembler = bool(cfg.EVALUATION.get("use_action_ensembler", False))
     visualize_future_video = bool(cfg.EVALUATION.get("visualize_future_video", False))
-    capture_steps = set(_get_future_frame_capture_steps(cfg)[1:])
+    capture_steps = (
+        set(_get_future_frame_capture_steps(cfg)[1:])
+        if visualize_future_video
+        else set()
+    )
 
     env.reset()
     obs = env.set_init_state(initial_state)
@@ -710,6 +715,23 @@ def load_eval_runtime(cfg: DictConfig) -> EvalRuntime:
     if int(cfg.EVALUATION.get("env_num", 1)) != 1:
         raise ValueError("H3 closed-loop evaluation supports exactly one env per worker")
 
+    num_video_frames = _get_num_video_frames(cfg)
+    action_horizon_cfg = cfg.EVALUATION.get("action_horizon")
+    action_horizon = (
+        int(cfg.data.train.num_frames) - 1
+        if action_horizon_cfg is None
+        else int(action_horizon_cfg)
+    )
+    if action_horizon != 32:
+        raise ValueError(
+            "Scheme B closed-loop evaluation requires exactly 32 actions, "
+            f"got {action_horizon}"
+        )
+    model_device = _resolve_eval_device(cfg)
+    validate_h3_local_device_mapping(
+        str(cfg.model.text_encoder_device), model_device
+    )
+
     checkpoint_path = Path(
         os.path.expanduser(os.path.expandvars(str(cfg.ckpt)))
     ).resolve()
@@ -722,7 +744,6 @@ def load_eval_runtime(cfg: DictConfig) -> EvalRuntime:
         verify_artifact(dataset_stats_path, str(expected_stats_sha), "dataset stats")
     checkpoint_metadata = inspect_scheme_b_checkpoint(checkpoint_path)
 
-    model_device = _resolve_eval_device(cfg)
     model_dtype = _mixed_precision_to_model_dtype(cfg.get("mixed_precision", "bf16"))
     model = instantiate(cfg.model, model_dtype=model_dtype, device=model_device)
     _load_model_checkpoint(model, str(checkpoint_path))
@@ -733,14 +754,6 @@ def load_eval_runtime(cfg: DictConfig) -> EvalRuntime:
     processor.set_normalizer_from_stats(dataset_stats)
     logging.info("Using dataset stats: %s", dataset_stats_path)
 
-    action_horizon_cfg = cfg.EVALUATION.get("action_horizon")
-    action_horizon = (
-        int(cfg.data.train.num_frames) - 1
-        if action_horizon_cfg is None
-        else int(action_horizon_cfg)
-    )
-    if action_horizon <= 0:
-        raise ValueError(f"EVALUATION.action_horizon must be positive, got {action_horizon}")
     video_size = cfg.data.train.get("video_size", [224, 224])
     if len(video_size) != 2:
         raise ValueError(f"data.train.video_size must be [H, W], got {video_size}")
@@ -754,7 +767,7 @@ def load_eval_runtime(cfg: DictConfig) -> EvalRuntime:
         dataset_stats_path=dataset_stats_path,
         checkpoint_path=checkpoint_path,
         model_load_duration=time.time() - load_started,
-        num_video_frames=_get_num_video_frames(cfg),
+        num_video_frames=num_video_frames,
         checkpoint_metadata=checkpoint_metadata,
     )
 
