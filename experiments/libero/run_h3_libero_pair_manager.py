@@ -129,6 +129,9 @@ def build_worker_command(
     ]
     environment = os.environ.copy()
     environment["CUDA_VISIBLE_DEVICES"] = f"{qwen_gpu},{h3_gpu}"
+    # robosuite 1.4.1 validates this against the physical ids listed in
+    # CUDA_VISIBLE_DEVICES before creating the EGL context.
+    environment["MUJOCO_EGL_DEVICE_ID"] = str(qwen_gpu)
     return command, environment
 
 
